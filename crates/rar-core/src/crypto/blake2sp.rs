@@ -237,6 +237,50 @@ impl Blake2sp {
         self.buflen += remaining;
     }
 
+    /// Streaming update parallelised across the 8 BLAKE2sp leaves.
+    pub fn update_parallel(&mut self, mut input: &[u8], threads: usize) {
+        if threads <= 1 || input.len() < 32 * 1024 {
+            self.update(input);
+            return;
+        }
+        let left = self.buflen;
+        let fill = 512 - left;
+        if left > 0 && input.len() >= fill {
+            self.buf[left..].copy_from_slice(&input[..fill]);
+            for (i, leaf) in self.leaves.iter_mut().enumerate() {
+                leaf.update(&self.buf[i * 64..(i + 1) * 64]);
+            }
+            input = &input[fill..];
+            self.buflen = 0;
+        }
+        let stripes = input.len() / 512;
+        if stripes > 0 {
+            let full = &input[..stripes * 512];
+            let nthreads = threads.min(8).max(1);
+            let per = (8 + nthreads - 1) / nthreads;
+            std::thread::scope(|scope| {
+                for (chunk_idx, leaf_chunk) in self.leaves.chunks_mut(per).enumerate() {
+                    let start_leaf = chunk_idx * per;
+                    scope.spawn(move || {
+                        for s in 0..stripes {
+                            let base = s * 512;
+                            for (j, leaf) in leaf_chunk.iter_mut().enumerate() {
+                                let idx = start_leaf + j;
+                                leaf.update(&full[base + idx * 64..base + (idx + 1) * 64]);
+                            }
+                        }
+                    });
+                }
+            });
+            input = &input[stripes * 512..];
+        }
+        let remaining = input.len();
+        if remaining > 0 {
+            self.buf[self.buflen..self.buflen + remaining].copy_from_slice(input);
+            self.buflen += remaining;
+        }
+    }
+
     pub fn finalize(mut self) -> [u8; 32] {
         for (i, leaf) in self.leaves.iter_mut().enumerate() {
             let start = i * 64;
@@ -294,5 +338,29 @@ mod tests {
             }
             assert_eq!(h.finalize(), one, "chunk size {chunk}");
         }
+    }
+
+    #[test]
+    fn parallel_update_matches_sequential() {
+        let mut x = 0x1357_9BDFu32;
+        let mut data = vec![0u8; 300_123];
+        for b in &mut data {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *b = x as u8;
+        }
+        let mut a = Blake2sp::new();
+        a.update(&data);
+        let ha = a.finalize();
+        let mut b = Blake2sp::new();
+        b.update_parallel(&data, 4);
+        let hb = b.finalize();
+        assert_eq!(ha, hb);
+        // Split updates with a partial prefix.
+        let mut c = Blake2sp::new();
+        c.update_parallel(&data[..100], 4);
+        c.update_parallel(&data[100..], 4);
+        assert_eq!(ha, c.finalize());
     }
 }

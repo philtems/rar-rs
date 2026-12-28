@@ -77,21 +77,43 @@ pub fn read_filter_record(r: &mut BitReader<'_>, current_out_pos: u64) -> Result
 
 /// Apply a filter in place on `block` (which starts at file offset `offset`).
 pub fn apply_filter(block: &mut [u8], offset: u64, kind: FilterKind, channels: u8) {
+    let mut scratch = Vec::new();
+    apply_filter_with_scratch(block, offset, kind, channels, &mut scratch);
+}
+
+/// Apply a filter in place, reusing `scratch` for filters that need a copy of
+/// the source block (delta decoding).
+pub(crate) fn apply_filter_with_scratch(
+    block: &mut [u8],
+    offset: u64,
+    kind: FilterKind,
+    channels: u8,
+    scratch: &mut Vec<u8>,
+) {
     match kind {
-        FilterKind::Delta => filter_delta(block, channels),
+        FilterKind::Delta => {
+            scratch.clear();
+            scratch.extend_from_slice(block);
+            filter_delta_with_input(block, scratch, channels);
+        }
         FilterKind::E8 => filter_e8(block, offset, false),
         FilterKind::E8E9 => filter_e8(block, offset, true),
         FilterKind::Arm => filter_arm(block, offset),
     }
 }
 
+#[cfg(test)]
 fn filter_delta(block: &mut [u8], channels: u8) {
+    let input = block.to_vec();
+    filter_delta_with_input(block, &input, channels);
+}
+
+fn filter_delta_with_input(block: &mut [u8], input: &[u8], channels: u8) {
     let ch = channels as usize;
     if ch == 0 || ch > 32 {
         return;
     }
     let len = block.len();
-    let input = block.to_vec();
     let mut src = 0usize;
     for c in 0..ch {
         let mut prev = 0u8;

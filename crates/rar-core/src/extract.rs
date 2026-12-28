@@ -10,9 +10,9 @@ use std::time::{Duration, SystemTime};
 
 use crate::archive::Rar5Archive;
 use crate::codec::rar5::Rar5Unpacker;
-use crate::crypto::aes::cbc_decrypt;
+use crate::crypto::aes::CbcDecryptor;
 use crate::crypto::blake2sp::Blake2sp;
-use crate::crypto::crc::{crc32, crc32_update};
+use crate::crypto::crc::{crc32_update, crc32_update_parallel};
 use crate::crypto::rar5::Rar5Keys;
 use crate::error::{RarError, Result};
 use crate::format::rar5::extra::{FileEncryption, Redirection};
@@ -46,6 +46,8 @@ pub struct ExtractOptions {
     pub password: Option<String>,
     /// Optional progress callback receiving cumulative uncompressed bytes.
     pub progress: Option<ProgressCallback>,
+    /// Worker threads for RAR5 block-parallel decompression (1 = sequential).
+    pub threads: usize,
 }
 
 impl Default for ExtractOptions {
@@ -61,6 +63,7 @@ impl Default for ExtractOptions {
             allow_unsafe_symlinks: false,
             password: None,
             progress: None,
+            threads: 1,
         }
     }
 }
@@ -508,17 +511,198 @@ fn validate_parts_encryption(parts: &[FilePart], final_header: &FileHeader) -> R
     Ok(())
 }
 
-fn read_data_area(reader: &mut dyn ReadSeek, offset: u64, size: u64) -> Result<Vec<u8>> {
-    let size = usize::try_from(size).map_err(|_| RarError::LimitExceeded("file data size"))?;
-    let mut buf = Vec::new();
-    buf.try_reserve_exact(size)
-        .map_err(|_| RarError::LimitExceeded("file data allocation"))?;
-    buf.resize(size, 0);
-    reader.seek(SeekFrom::Start(offset))?;
-    reader.read_exact(&mut buf)?;
-    Ok(buf)
+const PACKED_STREAM_CHUNK: usize = 32 * 1024;
+
+struct StreamPart {
+    volume: usize,
+    offset: u64,
+    size: u64,
+    verify_header: Option<FileHeader>,
 }
 
+/// Pull-based reader for compressed or encrypted packed data.
+///
+/// Reads volume spans on demand in 32 KiB chunks and decrypts AES-256-CBC one
+/// 16-byte block at a time, carrying the chaining value across chunks and split
+/// volumes. Non-final split parts are checksummed on their raw packed bytes as
+/// they are consumed.
+struct PackedStream<'a, 'v> {
+    volumes: &'a mut [&'v mut dyn ReadSeek],
+    parts: Vec<StreamPart>,
+    part_idx: usize,
+    part_remaining: u64,
+    part_crc: u32,
+    part_blake: Blake2sp,
+    total_remaining: u64,
+    total_len: u64,
+    buf: Vec<u8>,
+    buf_pos: usize,
+    buf_len: usize,
+    decrypt: Option<CbcDecryptor>,
+    file_name: String,
+    keys: Option<Rar5Keys>,
+}
+
+impl<'a, 'v> PackedStream<'a, 'v> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        volumes: &'a mut [&'v mut dyn ReadSeek],
+        parts: &[FilePart],
+        archives: &[&Rar5Archive],
+        file: &FileHeader,
+        keys: Option<&Rar5Keys>,
+        verify_checksums_enabled: bool,
+        encryption: Option<(&[u8; 32], &[u8; 16])>,
+    ) -> Result<Self> {
+        let mut stream_parts = Vec::with_capacity(parts.len());
+        let mut total: u64 = 0;
+        for part in parts {
+            let pf = part
+                .header
+                .file_header()
+                .ok_or(RarError::InvalidHeader("missing file header"))?;
+            let archive = archives[part.volume];
+            let offset = part.header.data_offset;
+            let size = part.header.data_size;
+            if offset
+                .checked_add(size)
+                .is_none_or(|end| end > archive.file_len)
+            {
+                return Err(RarError::Truncated("file data area"));
+            }
+            total = total
+                .checked_add(size)
+                .ok_or(RarError::LimitExceeded("split file size"))?;
+            let verify_header = if part.header.flags & header_flags::DATA_CONTINUES_IN_NEXT != 0
+                && verify_checksums_enabled
+            {
+                Some(pf.clone())
+            } else {
+                None
+            };
+            stream_parts.push(StreamPart {
+                volume: part.volume,
+                offset,
+                size,
+                verify_header,
+            });
+        }
+        if encryption.is_some() && !total.is_multiple_of(16) {
+            return Err(RarError::Crypto(
+                "ciphertext length is not a multiple of 16",
+            ));
+        }
+        let decrypt = encryption.map(|(key, iv)| CbcDecryptor::new(key, iv));
+        let mut stream = Self {
+            volumes,
+            parts: stream_parts,
+            part_idx: 0,
+            part_remaining: 0,
+            part_crc: 0xFFFF_FFFF,
+            part_blake: Blake2sp::new(),
+            total_remaining: total,
+            total_len: total,
+            buf: Vec::new(),
+            buf_pos: 0,
+            buf_len: 0,
+            decrypt,
+            file_name: file.name.clone(),
+            keys: keys.cloned(),
+        };
+        if stream.parts.is_empty() {
+            return Err(RarError::InvalidHeader("missing file data parts"));
+        }
+        stream.start_part()?;
+        Ok(stream)
+    }
+
+    fn start_part(&mut self) -> Result<()> {
+        let part = &self.parts[self.part_idx];
+        self.part_remaining = part.size;
+        self.part_crc = 0xFFFF_FFFF;
+        self.part_blake = Blake2sp::new();
+        self.volumes[part.volume].seek(SeekFrom::Start(part.offset))?;
+        Ok(())
+    }
+
+    fn finish_part(&mut self) -> Result<()> {
+        let idx = self.part_idx;
+        if let Some(header) = self.parts[idx].verify_header.clone() {
+            let crc = self.part_crc ^ 0xFFFF_FFFF;
+            let blake = std::mem::replace(&mut self.part_blake, Blake2sp::new()).finalize();
+            verify_checksums(&self.file_name, &header, crc, &blake, self.keys.as_ref())?;
+        }
+        self.part_idx += 1;
+        if self.part_idx < self.parts.len() {
+            self.start_part()?;
+        }
+        Ok(())
+    }
+
+    fn read_raw_exact(&mut self, out: &mut [u8]) -> Result<()> {
+        let mut written = 0usize;
+        while written < out.len() {
+            if self.part_idx >= self.parts.len() {
+                return Err(RarError::Truncated("file data area"));
+            }
+            if self.part_remaining == 0 {
+                self.finish_part()?;
+                continue;
+            }
+            let part = &self.parts[self.part_idx];
+            let take = out
+                .len()
+                .saturating_sub(written)
+                .min(usize::try_from(self.part_remaining).unwrap_or(usize::MAX));
+            self.volumes[part.volume].read_exact(&mut out[written..written + take])?;
+            if self.parts[self.part_idx].verify_header.is_some() {
+                self.part_blake.update(&out[written..written + take]);
+                self.part_crc = crc32_update(self.part_crc, &out[written..written + take]);
+            }
+            self.part_remaining -= take as u64;
+            written += take;
+            if self.part_remaining == 0 {
+                self.finish_part()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn read_plain_exact(&mut self, out: &mut [u8]) -> Result<()> {
+        let mut off = 0usize;
+        while off < out.len() {
+            if self.buf_pos < self.buf_len {
+                let take = (self.buf_len - self.buf_pos).min(out.len() - off);
+                out[off..off + take].copy_from_slice(&self.buf[self.buf_pos..self.buf_pos + take]);
+                self.buf_pos += take;
+                off += take;
+                continue;
+            }
+            if self.total_remaining == 0 {
+                return Err(RarError::Truncated("file data area"));
+            }
+            let want = (PACKED_STREAM_CHUNK as u64).min(self.total_remaining) as usize;
+            let mut chunk = std::mem::take(&mut self.buf);
+            if chunk.len() < want {
+                chunk.resize(want, 0);
+            }
+            let read_result = self.read_raw_exact(&mut chunk[..want]);
+            self.buf = chunk;
+            read_result?;
+            self.total_remaining -= want as u64;
+            if let Some(dec) = self.decrypt.as_mut() {
+                dec.decrypt_in_place(&mut self.buf[..want])?;
+            }
+            self.buf_pos = 0;
+            self.buf_len = want;
+        }
+        Ok(())
+    }
+
+    fn total_len(&self) -> u64 {
+        self.total_len
+    }
+}
 
 struct FileSink {
     file: Option<File>,
@@ -528,6 +712,7 @@ struct FileSink {
     hash_enabled: bool,
     compute_crc: bool,
     compute_blake: bool,
+    threads: usize,
 }
 
 impl FileSink {
@@ -536,6 +721,7 @@ impl FileSink {
         hash_enabled: bool,
         compute_crc: bool,
         compute_blake: bool,
+        threads: usize,
     ) -> Self {
         Self {
             file,
@@ -545,6 +731,7 @@ impl FileSink {
             hash_enabled,
             compute_crc,
             compute_blake,
+            threads,
         }
     }
 
@@ -556,10 +743,18 @@ impl FileSink {
         self.seen += chunk.len() as u64;
         if self.hash_enabled {
             if self.compute_crc {
-                self.crc_state = crc32_update(self.crc_state, chunk);
+                self.crc_state = if self.threads > 1 && chunk.len() >= 256 * 1024 {
+                    crc32_update_parallel(self.crc_state, chunk, self.threads)
+                } else {
+                    crc32_update(self.crc_state, chunk)
+                };
             }
             if self.compute_blake {
-                self.blake.update(chunk);
+                if self.threads > 1 && chunk.len() >= 128 * 1024 {
+                    self.blake.update_parallel(chunk, self.threads);
+                } else {
+                    self.blake.update(chunk);
+                }
             }
         }
         if let Some(f) = self.file.as_mut() {
@@ -885,15 +1080,13 @@ pub(crate) fn extract_core(
                     cleanup.armed = true;
                 }
                 let compute_crc = file.data_crc32.is_some();
-                let compute_blake = file
-                    .file_hash()
-                    .and_then(|h| h.as_blake2sp())
-                    .is_some();
+                let compute_blake = file.file_hash().and_then(|h| h.as_blake2sp()).is_some();
                 let mut sink = FileSink::new(
                     out_file,
                     !skip_existing,
                     compute_crc,
                     compute_blake,
+                    options.threads,
                 );
 
                 let progress_cb = options.progress.as_ref();
@@ -914,8 +1107,7 @@ pub(crate) fn extract_core(
                             .ok_or(RarError::InvalidHeader("missing file header"))?;
                         let offset = part.header.data_offset;
                         let size = part.header.data_size;
-                        let verify_part = part.header.flags
-                            & header_flags::DATA_CONTINUES_IN_NEXT
+                        let verify_part = part.header.flags & header_flags::DATA_CONTINUES_IN_NEXT
                             != 0
                             && options.verify_checksums;
                         let mut part_blake = Blake2sp::new();
@@ -946,67 +1138,35 @@ pub(crate) fn extract_core(
                         file.unpacked_size
                     };
                 } else {
-                    let mut raw_packed: Vec<u8> = Vec::new();
-                    let mut total_packed: u64 = 0;
-                    for part in parts {
-                        let pf = part
-                            .header
-                            .file_header()
-                            .ok_or(RarError::InvalidHeader("missing file header"))?;
-                        let archive = archives[part.volume];
-                        let offset = part.header.data_offset;
-                        let size = part.header.data_size;
-                        if offset
-                            .checked_add(size)
-                            .is_none_or(|end| end > archive.file_len)
-                        {
-                            return Err(RarError::Truncated("file data area"));
-                        }
-                        let part_data = read_data_area(volumes[part.volume], offset, size)?;
-                        total_packed = total_packed
-                            .checked_add(size)
-                            .ok_or(RarError::LimitExceeded("split file size"))?;
-                        if part.header.flags & header_flags::DATA_CONTINUES_IN_NEXT != 0
-                            && options.verify_checksums
-                        {
-                            // Non-final split parts checksum the packed bytes in this
-                            // volume (not the whole decompressed file).
-                            let mut blake = Blake2sp::new();
-                            blake.update(&part_data);
-                            let hash = blake.finalize();
-                            verify_checksums(
-                                &file.name,
-                                pf,
-                                crc32(&part_data),
-                                &hash,
-                                keys_opt.as_ref(),
-                            )?;
-                        }
-                        raw_packed.extend_from_slice(&part_data);
-                    }
-
-                    let mut packed = if let Some(enc) = &enc {
-                        let keys = keys_opt.as_ref().unwrap();
-                        cbc_decrypt(&keys.key, &enc.iv, &raw_packed)?
-                    } else {
-                        raw_packed
-                    };
-
+                    let encryption = enc
+                        .as_ref()
+                        .map(|e| (&keys_opt.as_ref().unwrap().key, &e.iv));
+                    let mut stream = PackedStream::new(
+                        volumes,
+                        parts,
+                        archives,
+                        file,
+                        keys_opt.as_ref(),
+                        options.verify_checksums,
+                        encryption,
+                    )?;
                     if is_store {
                         if file.unpacked_size_unknown() {
                             return Err(RarError::UnsupportedFeature(
                                 "encrypted stored file with unknown size".to_string(),
                             ));
                         }
-                        let n = usize::try_from(file.unpacked_size)
-                            .map_err(|_| RarError::LimitExceeded("stored file size"))?;
-                        if n > packed.len() {
+                        if stream.total_len() < file.unpacked_size {
                             return Err(RarError::Truncated("encrypted stored file data"));
                         }
-                        packed.truncate(n);
-                        for chunk in packed.chunks(64 * 1024) {
-                            sink.write(chunk)?;
+                        let mut remaining = file.unpacked_size;
+                        let mut buf = [0u8; 64 * 1024];
+                        while remaining > 0 {
+                            let take = remaining.min(buf.len() as u64) as usize;
+                            stream.read_plain_exact(&mut buf[..take])?;
+                            sink.write(&buf[..take])?;
                             report_partial(sink.seen);
+                            remaining -= take as u64;
                         }
                         file_progress_bytes = file.unpacked_size;
                     } else {
@@ -1015,13 +1175,14 @@ pub(crate) fn extract_core(
                         } else {
                             Some(file.unpacked_size)
                         };
-                        unpacker.decode_file_with_stats_to(
-                            &packed,
+                        unpacker.decode_file_streaming(
+                            |dst| stream.read_plain_exact(dst),
                             expected,
                             file.compression.solid,
                             file.compression.algorithm,
                             file.compression.dictionary_size,
                             Some(&report_partial),
+                            options.threads,
                             |chunk| sink.write(chunk),
                         )?;
                         file_progress_bytes = if file.unpacked_size_unknown() {

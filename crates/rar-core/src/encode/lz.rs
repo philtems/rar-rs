@@ -11,9 +11,7 @@ use std::collections::BinaryHeap;
 
 use crate::codec::bitwriter::BitWriter;
 use crate::codec::rar5::filter::{FilterKind, FilterRecord};
-use crate::encode::filter::{
-    apply_encoder_filters_for_method, kind_code, EncoderFilterOptions,
-};
+use crate::encode::filter::{apply_encoder_filters_for_method, kind_code, EncoderFilterOptions};
 use crate::error::Result;
 
 pub const DICT_SIZE: u32 = 1 << 20; // 1 MiB default for standalone encoder/tests
@@ -26,15 +24,43 @@ const HASH_DEPTH: usize = 128;
 const HASH_KEEP: usize = 256;
 const KEY_TABLE_BUCKETS_BITS: usize = 21;
 const KEY_TABLE_SLOTS: usize = 1 << (KEY_TABLE_BUCKETS_BITS + 1);
+const SHORT_TABLE_BUCKETS_BITS: usize = 19;
+const SHORT_TABLE_SLOTS: usize = 1 << (SHORT_TABLE_BUCKETS_BITS + 1);
+const MID_TABLE_BUCKETS_BITS: usize = 19;
+const MID_TABLE_SLOTS: usize = 1 << (MID_TABLE_BUCKETS_BITS + 1);
+const DEEP_LONG_BUCKETS_BITS: usize = 20;
+const DEEP_LONG_SLOTS: usize = 1 << (DEEP_LONG_BUCKETS_BITS + 1);
 
 #[inline(always)]
 fn key_bucket(key: u32) -> usize {
     ((key.wrapping_mul(0x9E37_79B1) >> (32 - KEY_TABLE_BUCKETS_BITS)) as usize) << 1
 }
+
+#[inline(always)]
+fn short_key_bucket(key: u32) -> usize {
+    ((key.wrapping_mul(0x85EB_CA6B) >> (32 - SHORT_TABLE_BUCKETS_BITS)) as usize) << 1
+}
+
+#[inline(always)]
+fn mid_key_bucket(key: u32) -> usize {
+    ((key.wrapping_mul(0xC2B2_AE35) >> (32 - MID_TABLE_BUCKETS_BITS)) as usize) << 1
+}
+
+#[inline(always)]
+fn long_key_bucket(key: u32) -> usize {
+    ((key.wrapping_mul(0x27D4_EB2F) >> (32 - DEEP_LONG_BUCKETS_BITS)) as usize) << 1
+}
+
+#[inline(always)]
+fn hash_key8(lo: u32, hi: u32) -> u32 {
+    let v = ((lo as u64) | ((hi as u64) << 32)) ^ ((hi as u64) << 17);
+    let v = v.wrapping_mul(0x9E37_79B1_85EB_CA87);
+    (v >> 32) as u32
+}
 const PARSE_WINDOW: usize = 8192;
 const PARSE_MASK: usize = PARSE_WINDOW - 1;
 const BLOCK_BITS_LIMIT: usize = 1 << 20; // 128 KiB per block
-// Static bit-cost model used by the optimal parser. Costs are in bits.
+                                         // Static bit-cost model used by the optimal parser. Costs are in bits.
 const COST_LITERAL: u64 = 8;
 const COST_NC: u64 = 7;
 const COST_DC: u64 = 5;
@@ -566,7 +592,7 @@ impl Choice {
 }
 
 #[inline(always)]
-fn candidate_lengths(lo: usize, hi: usize, out: &mut [usize; 8]) -> usize {
+fn candidate_lengths(lo: usize, hi: usize, out: &mut [usize]) -> usize {
     if lo > hi {
         return 0;
     }
@@ -589,6 +615,81 @@ fn candidate_lengths(lo: usize, hi: usize, out: &mut [usize; 8]) -> usize {
         out[6] = hi - 1;
         out[7] = hi;
         8
+    }
+}
+
+/// Sparse length set used by the deep-key optimal parser: shortest useful
+/// lengths and the longest ones give nearly identical ratios with half the
+/// DP relaxations on long matches.
+#[inline(always)]
+fn candidate_lengths_sparse(lo: usize, hi: usize, out: &mut [usize]) -> usize {
+    if lo > hi {
+        return 0;
+    }
+    if hi - lo < 4 {
+        let mut n = 0usize;
+        let mut len = lo;
+        while len <= hi {
+            out[n] = len;
+            n += 1;
+            len += 1;
+        }
+        n
+    } else {
+        out[0] = lo;
+        out[1] = lo + 1;
+        out[2] = hi - 1;
+        out[3] = hi;
+        4
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn relax_new_match(
+    cur_cost: u64,
+    cur_reps: [u32; 4],
+    i: usize,
+    dist32: u32,
+    l: usize,
+    min_lo: usize,
+    cost_ring: &mut [u64],
+    reps_ring: &mut [[u32; 4]],
+    choice_ring: &mut [Choice],
+    lens: &mut [usize],
+    sparse: bool,
+) {
+    let adjust = distance_adjust(dist32) as usize;
+    let lo = min_lo.max(2 + adjust);
+    if lo > l {
+        return;
+    }
+    let next_reps = [dist32, cur_reps[0], cur_reps[1], cur_reps[2]];
+    let dbits = distance_bits(dist32);
+    let dist_cost = if dbits <= 3 {
+        dbits as u64
+    } else {
+        (dbits - 4) as u64 + COST_LDC
+    };
+    let count = if sparse {
+        candidate_lengths_sparse(lo, l, lens)
+    } else {
+        candidate_lengths(lo, l, lens)
+    };
+    for &match_len in &lens[..count] {
+        let length_bits = LEN_SLOT_TABLE[match_len - adjust].extra_bits as u64;
+        let cost = cur_cost.saturating_add(COST_NC + length_bits + COST_DC + dist_cost);
+        let idx = (i + match_len) & PARSE_MASK;
+        if cost < cost_ring[idx] {
+            cost_ring[idx] = cost;
+            reps_ring[idx] = next_reps;
+            choice_ring[idx] = Choice {
+                kind: 2,
+                k: 0,
+                len: match_len as u16,
+                dist: dist32,
+            };
+        }
     }
 }
 
@@ -626,7 +727,11 @@ struct PackedChoices {
 
 impl PackedChoices {
     fn new(capacity: usize, dict_size: usize) -> Self {
-        let width = if dict_size <= ((1usize << 25) - 1) { 5 } else { 6 };
+        let width = if dict_size <= ((1usize << 25) - 1) {
+            5
+        } else {
+            6
+        };
         Self {
             data: Vec::with_capacity(capacity.saturating_mul(width)),
             width,
@@ -639,9 +744,7 @@ impl PackedChoices {
             2 => choice.dist as u64,
             _ => choice.k as u64,
         };
-        let packed = (choice.kind as u64)
-            | (((choice.len as u64) & 0x1FFF) << 2)
-            | (value << 15);
+        let packed = (choice.kind as u64) | (((choice.len as u64) & 0x1FFF) << 2) | (value << 15);
         let bytes = packed.to_le_bytes();
         self.data.extend_from_slice(&bytes[..self.width]);
     }
@@ -710,7 +813,8 @@ impl<'r> SymbolSink<'r> {
         let mut bw = BitWriter::new();
         encode_block(&mut bw, &self.block);
         let (data, used) = bw.finish();
-        self.out.extend_from_slice(&build_block(data, used, true, last));
+        self.out
+            .extend_from_slice(&build_block(data, used, true, last));
         self.block.clear();
         self.est_bits = 0;
     }
@@ -751,7 +855,8 @@ impl<'r> SymbolSink<'r> {
             let mut bw = BitWriter::new();
             encode_block(&mut bw, &[]);
             let (data, used) = bw.finish();
-            self.out.extend_from_slice(&build_block(data, used, true, true));
+            self.out
+                .extend_from_slice(&build_block(data, used, true, true));
         } else {
             self.flush(true);
         }
@@ -847,6 +952,47 @@ impl Effort {
     }
 }
 
+/// Small direct-mapped cache of previously measured matches: for a given
+/// distance, an earlier match of length L at position p proves that every
+/// following position j < p+L has a match of length at least p+L-j for the
+/// same distance. This lets the optimal parser resume prefix comparisons where
+/// the previous position stopped instead of rescanning the whole match.
+struct MatchCache {
+    slots: [(u32, usize); 32],
+}
+
+impl MatchCache {
+    fn new() -> Self {
+        Self {
+            slots: [(0, 0); 32],
+        }
+    }
+
+    #[inline(always)]
+    fn slot(dist: u32) -> usize {
+        ((dist.wrapping_mul(0x9E37_79B1)) >> 27) as usize
+    }
+
+    #[inline(always)]
+    fn lower_bound(&self, dist: u32, pos: usize) -> usize {
+        let (tag, end) = self.slots[Self::slot(dist)];
+        if tag == dist && end > pos {
+            end - pos
+        } else {
+            0
+        }
+    }
+
+    #[inline(always)]
+    fn record(&mut self, dist: u32, pos: usize, len: usize) {
+        let slot = &mut self.slots[Self::slot(dist)];
+        let end = pos + len;
+        if slot.0 != dist || end > slot.1 {
+            *slot = (dist, end);
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct LazyToken {
     kind: u8,
@@ -909,6 +1055,13 @@ pub struct LzEncoder {
     /// Ring buffer of previous positions in hash chains (absolute position & mask).
     prev: Vec<u32>,
     use_key_table: bool,
+    use_deep_key: bool,
+    short_head: Vec<u32>,
+    short_keys: Vec<u32>,
+    short_gen: Vec<u32>,
+    mid_head: Vec<u32>,
+    mid_keys: Vec<u32>,
+    mid_gen: Vec<u32>,
     rep: [u32; 4],
     last_len: u32,
     dict_size: usize,
@@ -958,10 +1111,36 @@ impl LzEncoder {
     fn build(dict_size: u32, method: u8, use_key_table: bool) -> Self {
         let dict_size = dict_size.clamp(MIN_DICT_SIZE, MAX_DICT_SIZE);
         let ring_size = (dict_size as usize).next_power_of_two();
-        let (head_len, head_keys) = if use_key_table {
-            (KEY_TABLE_SLOTS, vec![0u32; KEY_TABLE_SLOTS])
+        let use_deep_key = use_key_table && method >= 4;
+        let head_len = if use_deep_key {
+            DEEP_LONG_SLOTS
+        } else if use_key_table {
+            KEY_TABLE_SLOTS
         } else {
-            (HASH_SIZE, Vec::new())
+            HASH_SIZE
+        };
+        let head_keys = if use_key_table {
+            vec![0u32; head_len]
+        } else {
+            Vec::new()
+        };
+        let (short_head, short_keys, short_gen) = if use_deep_key {
+            (
+                vec![0u32; SHORT_TABLE_SLOTS],
+                vec![0u32; SHORT_TABLE_SLOTS],
+                vec![0u32; SHORT_TABLE_SLOTS],
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+        let (mid_head, mid_keys, mid_gen) = if use_deep_key {
+            (
+                vec![0u32; MID_TABLE_SLOTS],
+                vec![0u32; MID_TABLE_SLOTS],
+                vec![0u32; MID_TABLE_SLOTS],
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
         };
         Self {
             history: Vec::new(),
@@ -971,6 +1150,13 @@ impl LzEncoder {
             current_gen: 1,
             prev: Vec::new(),
             use_key_table,
+            use_deep_key,
+            short_head,
+            short_keys,
+            short_gen,
+            mid_head,
+            mid_keys,
+            mid_gen,
             rep: [0; 4],
             last_len: 0,
             dict_size: dict_size as usize,
@@ -994,6 +1180,8 @@ impl LzEncoder {
         self.current_gen = self.current_gen.wrapping_add(1);
         if self.current_gen == 0 {
             self.table_gen.fill(0);
+            self.short_gen.fill(0);
+            self.mid_gen.fill(0);
             self.current_gen = 1;
         }
         self.rep = [0; 4];
@@ -1135,12 +1323,177 @@ impl LzEncoder {
         }
     }
 
+    #[inline(always)]
+    fn short_slot_matches(&self, slot: usize, key: u32) -> bool {
+        self.short_gen[slot] == self.current_gen
+            && self.short_head[slot] != u32::MAX
+            && self.short_keys[slot] == key
+    }
+
+    #[inline(always)]
+    fn short_slot_occupied(&self, slot: usize) -> bool {
+        self.short_gen[slot] == self.current_gen && self.short_head[slot] != u32::MAX
+    }
+
+    #[inline(always)]
+    fn short_candidates(&self, key: u32) -> [u32; 2] {
+        let base = short_key_bucket(key);
+        let mut out = [u32::MAX; 2];
+        if self.short_slot_matches(base, key) {
+            out[0] = self.short_head[base];
+        }
+        if self.short_slot_matches(base + 1, key) {
+            if out[0] == u32::MAX {
+                out[0] = self.short_head[base + 1];
+            } else {
+                out[1] = self.short_head[base + 1];
+            }
+        }
+        out
+    }
+
+    #[inline(always)]
+    fn deep_slot_matches(&self, slot: usize, tag: u32) -> bool {
+        self.table_gen[slot] == self.current_gen
+            && self.head[slot] != u32::MAX
+            && self.head_keys[slot] == tag
+    }
+
+    #[inline(always)]
+    fn deep_slot_occupied(&self, slot: usize) -> bool {
+        self.table_gen[slot] == self.current_gen && self.head[slot] != u32::MAX
+    }
+
+    #[inline(always)]
+    fn deep_table_head(&self, tag: u32) -> u32 {
+        let base = long_key_bucket(tag);
+        if self.deep_slot_matches(base, tag) {
+            self.head[base]
+        } else if self.deep_slot_matches(base + 1, tag) {
+            self.head[base + 1]
+        } else {
+            u32::MAX
+        }
+    }
+
+    #[inline(always)]
+    fn mid_slot_matches(&self, slot: usize, key: u32) -> bool {
+        self.mid_gen[slot] == self.current_gen
+            && self.mid_head[slot] != u32::MAX
+            && self.mid_keys[slot] == key
+    }
+
+    #[inline(always)]
+    fn mid_slot_occupied(&self, slot: usize) -> bool {
+        self.mid_gen[slot] == self.current_gen && self.mid_head[slot] != u32::MAX
+    }
+
+    #[inline(always)]
+    fn mid_candidates(&self, key: u32) -> [u32; 2] {
+        let base = mid_key_bucket(key);
+        let mut out = [u32::MAX; 2];
+        if self.mid_slot_matches(base, key) {
+            out[0] = self.mid_head[base];
+        }
+        if self.mid_slot_matches(base + 1, key) {
+            if out[0] == u32::MAX {
+                out[0] = self.mid_head[base + 1];
+            } else {
+                out[1] = self.mid_head[base + 1];
+            }
+        }
+        out
+    }
+
+    fn insert_pos_deep(&mut self, pos: usize, off: usize, data: &[u8]) {
+        let key4 = u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+        // Short 4-byte exact-key table (2-way, no chain) provides recent
+        // candidates for lengths 4..7.
+        let sbase = short_key_bucket(key4);
+        let sslot = if self.short_slot_matches(sbase, key4) {
+            sbase
+        } else if self.short_slot_matches(sbase + 1, key4) {
+            sbase + 1
+        } else if !self.short_slot_occupied(sbase) {
+            sbase
+        } else if !self.short_slot_occupied(sbase + 1) {
+            sbase + 1
+        } else if self.short_head[sbase] <= self.short_head[sbase + 1] {
+            sbase
+        } else {
+            sbase + 1
+        };
+        self.short_gen[sslot] = self.current_gen;
+        self.short_head[sslot] = pos as u32;
+        self.short_keys[sslot] = key4;
+        if off + 8 > data.len() {
+            return;
+        }
+        let key4_hi = u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap());
+        let tag8 = hash_key8(key4, key4_hi);
+        let mbase = mid_key_bucket(tag8);
+        let mslot = if self.mid_slot_matches(mbase, tag8) {
+            mbase
+        } else if self.mid_slot_matches(mbase + 1, tag8) {
+            mbase + 1
+        } else if !self.mid_slot_occupied(mbase) {
+            mbase
+        } else if !self.mid_slot_occupied(mbase + 1) {
+            mbase + 1
+        } else if self.mid_head[mbase] <= self.mid_head[mbase + 1] {
+            mbase
+        } else {
+            mbase + 1
+        };
+        self.mid_gen[mslot] = self.current_gen;
+        self.mid_head[mslot] = pos as u32;
+        self.mid_keys[mslot] = tag8;
+        if off + 16 > data.len() {
+            return;
+        }
+        let key4_2 = u32::from_le_bytes(data[off + 8..off + 12].try_into().unwrap());
+        let key4_3 = u32::from_le_bytes(data[off + 12..off + 16].try_into().unwrap());
+        let tag8b = hash_key8(key4_2, key4_3);
+        let tag16 = hash_key8(tag8, tag8b);
+        let base = long_key_bucket(tag16);
+        let slot = if self.deep_slot_matches(base, tag16) {
+            base
+        } else if self.deep_slot_matches(base + 1, tag16) {
+            base + 1
+        } else if !self.deep_slot_occupied(base) {
+            base
+        } else if !self.deep_slot_occupied(base + 1) {
+            base + 1
+        } else if self.head[base] <= self.head[base + 1] {
+            base
+        } else {
+            base + 1
+        };
+        let old_head = if self.deep_slot_matches(slot, tag16) {
+            self.head[slot]
+        } else {
+            u32::MAX
+        };
+        let pslot = pos & self.mask;
+        if pslot >= self.prev.len() {
+            self.prev.resize(pslot + 1, u32::MAX);
+        }
+        self.prev[pslot] = old_head;
+        self.table_gen[slot] = self.current_gen;
+        self.head[slot] = pos as u32;
+        self.head_keys[slot] = tag16;
+    }
+
     fn insert_pos(&mut self, pos: usize, data: &[u8], base: usize) {
         if pos < base {
             return;
         }
         let off = pos - base;
         if off + 4 > data.len() || pos >= u32::MAX as usize {
+            return;
+        }
+        if self.use_deep_key {
+            self.insert_pos_deep(pos, off, data);
             return;
         }
         let key = u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
@@ -1385,8 +1738,7 @@ impl LzEncoder {
                 }
             }
             let reps = self.rep;
-            let mut token =
-                self.best_lazy_token(data, cur, base + cur, base, reps, self.effort);
+            let mut token = self.best_lazy_token(data, cur, base + cur, base, reps, self.effort);
             if let Some(b) = token {
                 if b.len < self.effort.lazy_threshold && cur + 1 < len {
                     while inserted < cur + 1 {
@@ -1464,6 +1816,7 @@ impl LzEncoder {
         reps_ring[0] = self.rep;
         let mut lens = [0usize; 8];
         let max_chain = self.effort.hash_depth.min(HASH_KEEP);
+        let mut match_cache = MatchCache::new();
         let mut last_progress = 0usize;
 
         for i in 0..len {
@@ -1505,7 +1858,14 @@ impl LzEncoder {
                     {
                         continue;
                     }
-                    let l = self.match_len_from(p, data, i, base, 2, max_len);
+                    let cached = match_cache.lower_bound(dist, global_cur);
+                    let l = if cached >= max_len {
+                        max_len
+                    } else {
+                        let start = cached.max(2);
+                        self.match_len_from(p, data, i, base, start, max_len)
+                    };
+                    match_cache.record(dist, global_cur, l);
                     if l < 2 {
                         continue;
                     }
@@ -1514,7 +1874,11 @@ impl LzEncoder {
                         next_reps[j] = next_reps[j - 1];
                     }
                     next_reps[0] = dist;
-                    let count = candidate_lengths(2, l, &mut lens);
+                    let count = if self.use_deep_key {
+                        candidate_lengths_sparse(2, l, &mut lens)
+                    } else {
+                        candidate_lengths(2, l, &mut lens)
+                    };
                     for &match_len in &lens[..count] {
                         let cost = cur_cost.saturating_add(
                             COST_NC + length_extra_bits(match_len as u32) + COST_RC,
@@ -1536,79 +1900,262 @@ impl LzEncoder {
 
             if max_len >= 4 && i + 4 <= len {
                 let key = u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
-                let mut p = if self.use_key_table {
-                    self.table_head(key)
-                } else {
-                    let h = hash4_u32(key);
-                    if self.table_gen[h] == self.current_gen {
-                        self.head[h]
-                    } else {
-                        u32::MAX
+                if self.use_deep_key {
+                    // Short matches (typically 4..7 bytes) come from the small
+                    // exact 4-byte table with its two most recent candidates.
+                    let mut short_cands = self.short_candidates(key);
+                    if short_cands[0] != u32::MAX
+                        && short_cands[1] != u32::MAX
+                        && short_cands[0] < short_cands[1]
+                    {
+                        short_cands.swap(0, 1);
                     }
-                };
-                let mut checked = 0usize;
-                let mut covered = 0usize;
-                while p != u32::MAX && checked < max_chain {
-                    if covered >= max_len {
-                        break;
-                    }
-                    let pp = p as usize;
-                    let dist = global_cur - pp;
-                    if dist > self.dict_size {
-                        break;
-                    }
-                    checked += 1;
-                    if !self.use_key_table && self.history_key4(pp, data, base) != key {
-                        p = self.prev_pos(pp);
-                        continue;
-                    }
-                    let can_beat = if covered >= 4 {
-                        self.history_byte(pp + covered, data, base) == data[i + covered]
-                    } else {
-                        true
-                    };
-                    if can_beat {
+                    let mut short_covered = 0usize;
+                    for cand in short_cands {
+                        if cand == u32::MAX {
+                            continue;
+                        }
+                        let pp = cand as usize;
+                        if pp >= global_cur {
+                            continue;
+                        }
+                        let dist = global_cur - pp;
+                        if dist > self.dict_size {
+                            continue;
+                        }
                         let l = self.match_len_from(pp, data, i, base, 4, max_len);
-                        if l > covered {
+                        if l < 4 || l <= short_covered {
+                            continue;
+                        }
+                        let dist32 = dist as u32;
+                        let min_len = 2 + distance_adjust(dist32) as usize;
+                        let lo = (short_covered + 1).max(min_len).max(4);
+                        if lo <= l {
+                            relax_new_match(
+                                cur_cost,
+                                cur_reps,
+                                i,
+                                dist32,
+                                l,
+                                lo,
+                                &mut cost_ring,
+                                &mut reps_ring,
+                                &mut choice_ring,
+                                &mut lens,
+                                true,
+                            );
+                        }
+                        short_covered = l;
+                    }
+                    if max_len >= 8 && i + 8 <= len {
+                        let key_hi = u32::from_le_bytes(data[i + 4..i + 8].try_into().unwrap());
+                        let tag8 = hash_key8(key, key_hi);
+                        // Mid matches (8..15 bytes) use the small 8-byte-key
+                        // table with its two most recent candidates.
+                        let mut mid_cands = self.mid_candidates(tag8);
+                        if mid_cands[0] != u32::MAX
+                            && mid_cands[1] != u32::MAX
+                            && mid_cands[0] < mid_cands[1]
+                        {
+                            mid_cands.swap(0, 1);
+                        }
+                        let mut mid_covered = 0usize;
+                        for cand in mid_cands {
+                            if cand == u32::MAX {
+                                continue;
+                            }
+                            let pp = cand as usize;
+                            if pp >= global_cur {
+                                continue;
+                            }
+                            let dist = global_cur - pp;
+                            if dist > self.dict_size {
+                                continue;
+                            }
+                            if self.history_key4(pp, data, base) != key
+                                || self.history_key4(pp + 4, data, base) != key_hi
+                            {
+                                continue;
+                            }
+                            let l = self.match_len_from(pp, data, i, base, 8, max_len);
+                            if l < 8 || l <= mid_covered {
+                                continue;
+                            }
                             let dist32 = dist as u32;
                             let min_len = 2 + distance_adjust(dist32) as usize;
-                            let lo = (covered + 1).max(min_len);
+                            let lo = (mid_covered + 1).max(min_len).max(4);
                             if lo <= l {
-                                let next_reps = [dist32, cur_reps[0], cur_reps[1], cur_reps[2]];
-                                let adjust = distance_adjust(dist32) as usize;
-                                let dist_cost = DIST_COST_BY_BITS[distance_bits(dist32) as usize];
-                                let count = candidate_lengths(lo, l, &mut lens);
-                                for &match_len in &lens[..count] {
-                                    let length_bits =
-                                        LEN_SLOT_TABLE[match_len - adjust].extra_bits as u64;
-                                    let cost = cur_cost.saturating_add(
-                                        COST_NC + length_bits + COST_DC + dist_cost,
-                                    );
-                                    let idx = (i + match_len) & PARSE_MASK;
-                                    if cost < cost_ring[idx] {
-                                        cost_ring[idx] = cost;
-                                        reps_ring[idx] = next_reps;
-                                        choice_ring[idx] = Choice {
-                                            kind: 2,
-                                            k: 0,
-                                            len: match_len as u16,
-                                            dist: dist32,
-                                        };
+                                relax_new_match(
+                                    cur_cost,
+                                    cur_reps,
+                                    i,
+                                    dist32,
+                                    l,
+                                    lo,
+                                    &mut cost_ring,
+                                    &mut reps_ring,
+                                    &mut choice_ring,
+                                    &mut lens,
+                                    true,
+                                );
+                            }
+                            mid_covered = l;
+                        }
+                        // Long matches (16+ bytes) traverse the deep 16-byte-key
+                        // chain, which is much shorter than a 4-byte chain.
+                        if max_len >= 16 && i + 16 <= len {
+                            let key4_2 =
+                                u32::from_le_bytes(data[i + 8..i + 12].try_into().unwrap());
+                            let key4_3 =
+                                u32::from_le_bytes(data[i + 12..i + 16].try_into().unwrap());
+                            let tag8b = hash_key8(key4_2, key4_3);
+                            let tag16 = hash_key8(tag8, tag8b);
+                            let mut p = self.deep_table_head(tag16);
+                            let mut checked = 0usize;
+                            let mut covered = 0usize;
+                            while p != u32::MAX && checked < max_chain {
+                                if covered >= max_len {
+                                    break;
+                                }
+                                let pp = p as usize;
+                                let dist = global_cur - pp;
+                                if dist > self.dict_size {
+                                    break;
+                                }
+                                checked += 1;
+                                if self.history_key4(pp, data, base) != key
+                                    || self.history_key4(pp + 4, data, base) != key_hi
+                                    || self.history_key4(pp + 8, data, base) != key4_2
+                                    || self.history_key4(pp + 12, data, base) != key4_3
+                                {
+                                    p = self.prev_pos(pp);
+                                    continue;
+                                }
+                                let dist32 = dist as u32;
+                                let cached = match_cache.lower_bound(dist32, global_cur);
+                                if cached > 0 {}
+                                let can_beat = if covered >= 16 && cached <= covered {
+                                    self.history_byte(pp + covered, data, base) == data[i + covered]
+                                } else {
+                                    true
+                                };
+                                if can_beat {
+                                    let l = if cached >= max_len {
+                                        max_len
+                                    } else {
+                                        let start = cached.max(16);
+                                        let r =
+                                            self.match_len_from(pp, data, i, base, start, max_len);
+                                        r
+                                    };
+                                    match_cache.record(dist32, global_cur, l);
+                                    if l > covered {
+                                        let min_len = 2 + distance_adjust(dist32) as usize;
+                                        let lo = (covered + 1).max(min_len);
+                                        if lo <= l {
+                                            relax_new_match(
+                                                cur_cost,
+                                                cur_reps,
+                                                i,
+                                                dist32,
+                                                l,
+                                                lo,
+                                                &mut cost_ring,
+                                                &mut reps_ring,
+                                                &mut choice_ring,
+                                                &mut lens,
+                                                true,
+                                            );
+                                        }
+                                        covered = l;
+                                    }
+                                    if l >= max_len {
+                                        break;
                                     }
                                 }
+                                if covered >= self.effort.nice_len
+                                    || (checked >= self.effort.soft_depth && covered >= 8)
+                                {
+                                    break;
+                                }
+                                p = self.prev_pos(pp);
                             }
-                            covered = l;
                         }
-                        if l >= max_len {
+                    }
+                } else {
+                    let mut p = if self.use_key_table {
+                        self.table_head(key)
+                    } else {
+                        let h = hash4_u32(key);
+                        if self.table_gen[h] == self.current_gen {
+                            self.head[h]
+                        } else {
+                            u32::MAX
+                        }
+                    };
+                    let mut checked = 0usize;
+                    let mut covered = 0usize;
+                    while p != u32::MAX && checked < max_chain {
+                        if covered >= max_len {
                             break;
                         }
+                        let pp = p as usize;
+                        let dist = global_cur - pp;
+                        if dist > self.dict_size {
+                            break;
+                        }
+                        checked += 1;
+                        if !self.use_key_table && self.history_key4(pp, data, base) != key {
+                            p = self.prev_pos(pp);
+                            continue;
+                        }
+                        let dist32 = dist as u32;
+                        let cached = match_cache.lower_bound(dist32, global_cur);
+                        let can_beat = if covered >= 4 && cached <= covered {
+                            self.history_byte(pp + covered, data, base) == data[i + covered]
+                        } else {
+                            true
+                        };
+                        if can_beat {
+                            let l = if cached >= max_len {
+                                max_len
+                            } else {
+                                let start = cached.max(4);
+                                let r = self.match_len_from(pp, data, i, base, start, max_len);
+                                r
+                            };
+                            match_cache.record(dist32, global_cur, l);
+                            if l > covered {
+                                let min_len = 2 + distance_adjust(dist32) as usize;
+                                let lo = (covered + 1).max(min_len);
+                                if lo <= l {
+                                    relax_new_match(
+                                        cur_cost,
+                                        cur_reps,
+                                        i,
+                                        dist32,
+                                        l,
+                                        lo,
+                                        &mut cost_ring,
+                                        &mut reps_ring,
+                                        &mut choice_ring,
+                                        &mut lens,
+                                        false,
+                                    );
+                                }
+                                covered = l;
+                            }
+                            if l >= max_len {
+                                break;
+                            }
+                        }
+                        if covered >= self.effort.nice_len
+                            || (checked >= self.effort.soft_depth && covered >= 8)
+                        {
+                            break;
+                        }
+                        p = self.prev_pos(pp);
                     }
-                    if covered >= self.effort.nice_len
-                        || (checked >= self.effort.soft_depth && covered >= 8)
-                    {
-                        break;
-                    }
-                    p = self.prev_pos(pp);
                 }
             }
 
@@ -2025,7 +2572,15 @@ mod tests {
             let dist = x.max(1);
             assert_eq!(distance_slot(dist), ref_distance_slot(dist), "dist={dist}");
         }
-        for &dist in &[262_144u32, 262_145, 1 << 20, (1 << 30) - 1, 1 << 30, 2_147_483_648, u32::MAX] {
+        for &dist in &[
+            262_144u32,
+            262_145,
+            1 << 20,
+            (1 << 30) - 1,
+            1 << 30,
+            2_147_483_648,
+            u32::MAX,
+        ] {
             assert_eq!(distance_slot(dist), ref_distance_slot(dist), "dist={dist}");
         }
     }

@@ -1398,7 +1398,11 @@ fn write_solid_stores_incompressible_files_without_breaking_state() {
     fs::write(root.join("a.txt"), &semi).unwrap();
     fs::write(root.join("rand.bin"), &random).unwrap();
     fs::write(root.join("c.txt"), &semi).unwrap();
-    let inputs = vec![root.join("a.txt"), root.join("rand.bin"), root.join("c.txt")];
+    let inputs = vec![
+        root.join("a.txt"),
+        root.join("rand.bin"),
+        root.join("c.txt"),
+    ];
 
     let path = root.join("solid-mixed.rar");
     let opts = WriteOptions {
@@ -1434,14 +1438,8 @@ fn write_solid_stores_incompressible_files_without_breaking_state() {
     let dest = root.join("out-mixed");
     let report = extract_with_password(&path, &dest, None).unwrap();
     assert_eq!(report.files, 3);
-    assert_eq!(
-        fs::read(out_path(&dest, root, "a.txt")).unwrap(),
-        semi
-    );
-    assert_eq!(
-        fs::read(out_path(&dest, root, "rand.bin")).unwrap(),
-        random
-    );
+    assert_eq!(fs::read(out_path(&dest, root, "a.txt")).unwrap(), semi);
+    assert_eq!(fs::read(out_path(&dest, root, "rand.bin")).unwrap(), random);
     assert_eq!(fs::read(out_path(&dest, root, "c.txt")).unwrap(), semi);
 
     // Stored member as the very first file: it has no solid flag and creates
@@ -1508,5 +1506,120 @@ fn parallel_non_solid_matches_sequential_output() {
         let dest = root.join(format!("out-m{method}"));
         let report = extract_with_password(&par, &dest, None).unwrap();
         assert_eq!(report.files, 5);
+    }
+}
+
+#[test]
+fn parallel_extract_matches_sequential_and_hashes() {
+    let tmp = TempDir::new("extract-parallel");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    let pattern: Vec<u8> = (0..4096u32)
+        .map(|i| {
+            if i % 3 == 0 {
+                b'a'
+            } else {
+                (i * 37 % 251) as u8
+            }
+        })
+        .collect();
+    let mut data = Vec::with_capacity(2_500_000);
+    for i in 0..610u32 {
+        data.extend_from_slice(&pattern);
+        data.push((i & 0xff) as u8);
+    }
+    fs::write(root.join("src/big.dat"), &data).unwrap();
+    let inputs = vec![root.join("src")];
+    for (name, hash_blake) in [("crc", false), ("blake", true)] {
+        let archive = root.join(format!("mt-{name}.rar"));
+        create_archive(
+            &archive,
+            &inputs,
+            &WriteOptions {
+                method: 3,
+                dictionary_size: Some(256 * 1024),
+                hash_blake2sp: hash_blake,
+                ..WriteOptions::default()
+            },
+        )
+        .unwrap();
+        let out1 = root.join(format!("out1-{name}"));
+        let out4 = root.join(format!("out4-{name}"));
+        let set = Rar5VolumeSet::open_path(&archive, None).unwrap();
+        let r1 = set
+            .extract(
+                &out1,
+                &ExtractOptions {
+                    threads: 1,
+                    ..ExtractOptions::default()
+                },
+            )
+            .unwrap();
+        let r4 = set
+            .extract(
+                &out4,
+                &ExtractOptions {
+                    threads: 4,
+                    ..ExtractOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(r1.files, r4.files);
+        assert_eq!(r1.crc_verified, r4.crc_verified);
+        assert_eq!(r1.blake2sp_verified, r4.blake2sp_verified);
+        let a = fs::read(out_path(&out1, root, "src/big.dat")).unwrap();
+        let b = fs::read(out_path(&out4, root, "src/big.dat")).unwrap();
+        assert_eq!(a, data);
+        assert_eq!(b, data);
+    }
+}
+
+#[test]
+fn streaming_encrypted_compressed_spans_chunks_and_volumes() {
+    let tmp = TempDir::new("stream-enc");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    let mut data = Vec::with_capacity(360_000);
+    let pattern: Vec<u8> = (0..4096u32)
+        .map(|i| {
+            if i % 5 == 0 {
+                b'\n'
+            } else {
+                b'a' + (i % 23) as u8
+            }
+        })
+        .collect();
+    for i in 0..90u32 {
+        data.extend_from_slice(&pattern);
+        data.extend_from_slice(format!("block {i:04}\n").as_bytes());
+    }
+    fs::write(root.join("src/large.txt"), &data).unwrap();
+    let inputs = vec![root.join("src")];
+
+    for (tag, volume_size) in [("single", None), ("split", Some(50_000))] {
+        let archive = root.join(format!("{tag}.rar"));
+        let opts = WriteOptions {
+            method: 3,
+            dictionary_size: Some(256 * 1024),
+            password: Some("secret".into()),
+            volume_size,
+            ..WriteOptions::default()
+        };
+        let created = create_archive(&archive, &inputs, &opts).unwrap();
+        let first = created.archive_paths[0].clone();
+        for threads in [1usize, 4] {
+            let dest = root.join(format!("out-{tag}-{threads}"));
+            let set = Rar5VolumeSet::open_path(&first, Some(b"secret")).unwrap();
+            let options = ExtractOptions {
+                password: Some("secret".into()),
+                threads,
+                ..ExtractOptions::default()
+            };
+            let report = set.extract(&dest, &options).unwrap();
+            assert_eq!(report.files, 1);
+            assert_eq!(report.crc_verified, 1);
+            let out = out_path(&dest, root, "src/large.txt");
+            assert_eq!(fs::read(out).unwrap(), data);
+        }
     }
 }

@@ -8,7 +8,7 @@ pub const LDC: usize = 16;
 pub const RC: usize = 44;
 pub const MAX_CODE_LEN: usize = 15;
 pub const BC_SYMBOLS: usize = 20;
-const FAST_BITS: usize = 10;
+const MAX_FAST_BITS: usize = 9;
 
 /// Canonical Huffman decoder (lengths 0..=15) with a fast lookup table.
 #[derive(Debug, Clone)]
@@ -18,11 +18,32 @@ pub struct HuffmanCode {
     start: [u32; MAX_CODE_LEN + 1],
     symbols: Vec<u16>,
     fast: Vec<u32>,
+    fast_bits: usize,
     max_len: usize,
 }
 
 impl HuffmanCode {
+    pub fn empty() -> Self {
+        Self {
+            count: [0; MAX_CODE_LEN + 1],
+            first: [0; MAX_CODE_LEN + 1],
+            start: [0; MAX_CODE_LEN + 1],
+            symbols: Vec::new(),
+            fast: Vec::new(),
+            fast_bits: 6,
+            max_len: 0,
+        }
+    }
+
     pub fn from_lengths(lengths: &[u8]) -> Result<Self> {
+        let mut code = Self::empty();
+        code.load_lengths(lengths)?;
+        Ok(code)
+    }
+
+    /// Recompute this decoder from new code lengths, reusing its symbol and
+    /// lookup-table allocations.
+    pub fn load_lengths(&mut self, lengths: &[u8]) -> Result<()> {
         if lengths.len() > u16::MAX as usize + 1 {
             return Err(RarError::InvalidStream("Huffman alphabet too large"));
         }
@@ -54,49 +75,58 @@ impl HuffmanCode {
                 max_len = len;
             }
         }
-        let mut symbols = Vec::with_capacity(lengths.len());
+        self.symbols.clear();
+        if self.symbols.capacity() < lengths.len() {
+            self.symbols
+                .try_reserve(lengths.len() - self.symbols.capacity())
+                .map_err(|_| RarError::LimitExceeded("Huffman symbol table"))?;
+        }
         for len in 1..=MAX_CODE_LEN {
             for (sym, &l) in lengths.iter().enumerate() {
                 if l as usize == len {
-                    symbols.push(sym as u16);
+                    self.symbols.push(sym as u16);
                 }
             }
         }
-        let mut fast = vec![0u32; 1usize << FAST_BITS];
-        let max_fast = FAST_BITS.min(max_len);
+        let fast_bits = if lengths.len() >= 256 {
+            MAX_FAST_BITS
+        } else {
+            6
+        };
+        let fast_len = 1usize << fast_bits;
+        if self.fast.len() != fast_len {
+            self.fast.resize(fast_len, 0);
+        }
+        self.fast.fill(0);
+        let max_fast = fast_bits.min(max_len);
         for len in 1..=max_fast {
             let cnt = count[len] as usize;
             let start_idx = start[len] as usize;
             let first_code = first[len] as usize;
-            let shift = FAST_BITS - len;
+            let shift = fast_bits - len;
             let fill = 1usize << shift;
             for j in 0..cnt {
-                let sym = symbols[start_idx + j];
+                let sym = self.symbols[start_idx + j];
                 let entry = ((len as u32) << 16) | sym as u32;
                 let base = (first_code + j) << shift;
-                fast[base..base + fill].fill(entry);
+                self.fast[base..base + fill].fill(entry);
             }
         }
-        Ok(Self {
-            count,
-            first,
-            start,
-            symbols,
-            fast,
-            max_len,
-        })
+        self.count = count;
+        self.first = first;
+        self.start = start;
+        self.fast_bits = fast_bits;
+        self.max_len = max_len;
+        Ok(())
     }
 
     #[inline(always)]
     pub fn decode(&self, r: &mut BitReader<'_>) -> Result<u16> {
-        if self.symbols.is_empty() {
-            return Err(RarError::InvalidStream("empty Huffman code"));
-        }
         let remaining = r.remaining_bits();
         if remaining == 0 {
             return Err(RarError::Truncated("bitstream"));
         }
-        let peek = r.peek_bits(FAST_BITS as u32) as usize;
+        let peek = r.peek_bits(self.fast_bits as u32) as usize;
         let entry = self.fast[peek];
         if entry != 0 {
             let len = (entry >> 16) as usize;
@@ -112,6 +142,9 @@ impl HuffmanCode {
     #[cold]
     #[inline(never)]
     fn decode_slow(&self, r: &mut BitReader<'_>) -> Result<u16> {
+        if self.symbols.is_empty() {
+            return Err(RarError::InvalidStream("empty Huffman code"));
+        }
         let mut code: u32 = 0;
         for len in 1..=self.max_len {
             code = (code << 1) | r.read_bit()?;
@@ -145,6 +178,15 @@ pub struct Rar5Tables {
 }
 
 impl Rar5Tables {
+    pub fn empty() -> Self {
+        Self {
+            nc: HuffmanCode::empty(),
+            dc: HuffmanCode::empty(),
+            ldc: HuffmanCode::empty(),
+            rc: HuffmanCode::empty(),
+        }
+    }
+
     pub fn algorithm_version(&self) -> usize {
         // DC sizes: 64 for v0, 80 for v1; recover from LDC-independent field is not
         // stored, callers keep the DC alphabet count separately if needed.
@@ -182,6 +224,17 @@ fn read_bc_lengths(r: &mut BitReader<'_>) -> Result<[u8; BC_SYMBOLS]> {
 
 /// Read the Huffman tables at the current position of `r`.
 pub fn read_tables(r: &mut BitReader<'_>, dc_symbols: usize) -> Result<Rar5Tables> {
+    let mut tables = Rar5Tables::empty();
+    read_tables_into(r, dc_symbols, &mut tables)?;
+    Ok(tables)
+}
+
+/// Read Huffman tables into an existing table set, reusing allocations.
+pub fn read_tables_into(
+    r: &mut BitReader<'_>,
+    dc_symbols: usize,
+    tables: &mut Rar5Tables,
+) -> Result<()> {
     let bc_lengths = read_bc_lengths(r)?;
     let bc = HuffmanCode::from_lengths(&bc_lengths)?;
     let total = NC + dc_symbols + LDC + RC;
@@ -235,11 +288,15 @@ pub fn read_tables(r: &mut BitReader<'_>, dc_symbols: usize) -> Result<Rar5Table
             _ => return Err(RarError::InvalidStream("invalid BC symbol")),
         }
     }
-    let nc = HuffmanCode::from_lengths(&lengths[0..NC])?;
-    let dc = HuffmanCode::from_lengths(&lengths[NC..NC + dc_symbols])?;
-    let ldc = HuffmanCode::from_lengths(&lengths[NC + dc_symbols..NC + dc_symbols + LDC])?;
-    let rc = HuffmanCode::from_lengths(&lengths[NC + dc_symbols + LDC..total])?;
-    Ok(Rar5Tables { nc, dc, ldc, rc })
+    tables.nc.load_lengths(&lengths[0..NC])?;
+    tables.dc.load_lengths(&lengths[NC..NC + dc_symbols])?;
+    tables
+        .ldc
+        .load_lengths(&lengths[NC + dc_symbols..NC + dc_symbols + LDC])?;
+    tables
+        .rc
+        .load_lengths(&lengths[NC + dc_symbols + LDC..total])?;
+    Ok(())
 }
 
 #[cfg(test)]

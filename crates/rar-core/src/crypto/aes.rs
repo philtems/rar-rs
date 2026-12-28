@@ -236,6 +236,43 @@ pub fn cbc_decrypt(key: &[u8; 32], iv: &[u8; 16], data: &[u8]) -> Result<Vec<u8>
     Ok(out)
 }
 
+/// Stateful AES-256-CBC decryptor for streaming packed data.
+///
+/// The chaining value is kept across arbitrary chunk boundaries; every call to
+/// [`CbcDecryptor::decrypt_in_place`] must receive a whole number of 16-byte
+/// ciphertext blocks.
+pub struct CbcDecryptor {
+    cipher: Aes256,
+    prev: [u8; 16],
+}
+
+impl CbcDecryptor {
+    pub fn new(key: &[u8; 32], iv: &[u8; 16]) -> Self {
+        Self {
+            cipher: Aes256::new(key),
+            prev: *iv,
+        }
+    }
+
+    pub fn decrypt_in_place(&mut self, data: &mut [u8]) -> Result<()> {
+        if !data.len().is_multiple_of(16) {
+            return Err(RarError::Crypto(
+                "ciphertext length is not a multiple of 16",
+            ));
+        }
+        let (blocks, _) = data.as_chunks_mut::<16>();
+        for block in blocks {
+            let cipher_block = *block;
+            self.cipher.decrypt_block(block);
+            for i in 0..16 {
+                block[i] ^= self.prev[i];
+            }
+            self.prev = cipher_block;
+        }
+        Ok(())
+    }
+}
+
 /// AES-256-CBC encryption (no padding added). `data.len()` must be a multiple
 /// of 16.
 pub fn cbc_encrypt(key: &[u8; 32], iv: &[u8; 16], data: &[u8]) -> Result<Vec<u8>> {
@@ -426,5 +463,39 @@ mod tests {
         assert_eq!(hex(&block), "69c4e0d86a7b0430d8cdb78070b4c55a");
         aes.decrypt_block(&mut block);
         assert_eq!(hex(&block), "00112233445566778899aabbccddeeff");
+    }
+    #[test]
+    fn streaming_cbc_decrypt_matches_one_shot_for_chunk_sizes() {
+        let key = [0x42u8; 32];
+        let iv = [0x11u8; 16];
+        let mut plain = vec![0u8; 16 * 200 + 5];
+        let mut x = 0xDEAD_BEEFu32;
+        for b in &mut plain {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *b = x as u8;
+        }
+        // Feed only whole blocks through the CBC API.
+        let blocks = &plain[..16 * 200];
+        let cipher = cbc_encrypt(&key, &iv, blocks).unwrap();
+        for chunk in [16usize, 32, 48, 160, 1024, 4096] {
+            let mut dec = cipher.clone();
+            let mut out = Vec::new();
+            let mut d = CbcDecryptor::new(&key, &iv);
+            let mut bad = false;
+            for piece in dec.chunks_mut(chunk) {
+                if d.decrypt_in_place(piece).is_err() {
+                    bad = true;
+                    break;
+                }
+                out.extend_from_slice(piece);
+            }
+            assert!(!bad);
+            assert_eq!(out, blocks, "chunk size {chunk}");
+        }
+        let mut d = CbcDecryptor::new(&key, &iv);
+        let mut odd = [0u8; 17];
+        assert!(d.decrypt_in_place(&mut odd).is_err());
     }
 }

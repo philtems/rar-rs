@@ -93,9 +93,8 @@ impl ProgressDisplay {
             state.finished = true;
             return;
         }
-        let changed = !state.printed_any
-            || state.done != state.last_done
-            || state.total != state.last_total;
+        let changed =
+            !state.printed_any || state.done != state.last_done || state.total != state.last_total;
         let has_progress = state.printed_any || state.done != 0 || state.total != 0;
         if changed && has_progress {
             render_progress(&mut state, Instant::now());
@@ -131,9 +130,8 @@ fn render_progress(state: &mut ProgressState, now: Instant) {
     } else if state.done >= state.total {
         (Some(elapsed), Some(Duration::ZERO))
     } else {
-        let est = Duration::from_secs_f64(
-            elapsed.as_secs_f64() * state.total as f64 / state.done as f64,
-        );
+        let est =
+            Duration::from_secs_f64(elapsed.as_secs_f64() * state.total as f64 / state.done as f64);
         let rem = est.checked_sub(elapsed).unwrap_or(Duration::ZERO);
         (Some(est), Some(rem))
     };
@@ -183,9 +181,8 @@ fn update_progress(shared: &Arc<Mutex<ProgressState>>, progress: rar_core::Progr
     let due = state
         .last_emit
         .is_none_or(|last| now.duration_since(last) >= interval);
-    let unchanged = state.printed_any
-        && state.last_done == state.done
-        && state.last_total == state.total;
+    let unchanged =
+        state.printed_any && state.last_done == state.done && state.last_total == state.total;
     if (!state.printed_any || complete || due) && !unchanged {
         render_progress(&mut state, now);
     }
@@ -992,6 +989,7 @@ fn detect_archive_kind(data: &[u8]) -> ArchiveKind {
 
 fn cmd_extract(cmd: &str, args: &[String]) -> rar_core::Result<()> {
     let mut overwrite = true;
+    let mut threads = 1usize;
     let mut inul = false;
     let mut restore_times = true;
     let mut restore_owner = false;
@@ -1016,6 +1014,9 @@ fn cmd_extract(cmd: &str, args: &[String]) -> rar_core::Result<()> {
                 "-ts-" => restore_times = false,
                 "-ow" => restore_owner = true,
                 "-ams" | "-amr" | "-am" => {}
+                other if parse_extract_threads(other).is_some() => {
+                    threads = parse_extract_threads(other).unwrap();
+                }
                 other if parse_ts_switch(other, &mut rar_core::MetadataOptions::default()) => {
                     restore_times = true;
                 }
@@ -1059,6 +1060,7 @@ fn cmd_extract(cmd: &str, args: &[String]) -> rar_core::Result<()> {
         restore_owner,
         password: password.clone(),
         progress: Some(progress.callback()),
+        threads,
         ..ExtractOptions::default()
     };
     if !inul {
@@ -1128,6 +1130,24 @@ fn parse_size_suffix(s: &str) -> Option<u64> {
         return None;
     }
     digits.parse::<u64>().ok().map(|n| n.saturating_mul(mult))
+}
+
+fn parse_extract_threads(arg: &str) -> Option<usize> {
+    if let Some(rest) = arg.strip_prefix("-mt") {
+        if rest.is_empty() {
+            return Some(
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1),
+            );
+        }
+        if let Ok(n) = rest.parse::<usize>() {
+            if (1..=256).contains(&n) {
+                return Some(n);
+            }
+        }
+    }
+    None
 }
 
 fn apply_threads_switch(arg: &str, opts: &mut WriteOptions) -> bool {
@@ -2031,9 +2051,7 @@ fn cmd_delete(args: &[String]) -> rar_core::Result<()> {
             password.as_deref().map(str::as_bytes),
         )?,
         _ => {
-            return Err(RarError::UnsupportedFormat(
-                "d: unsupported archive format",
-            ));
+            return Err(RarError::UnsupportedFormat("d: unsupported archive format"));
         }
     };
     println!("Deleted {deleted} file(s) from {archive}");
@@ -2468,9 +2486,8 @@ fn cmd_ch(args: &[String]) -> rar_core::Result<()> {
                 other if other.starts_with("-z") => return cmd_comment(args),
                 other if other.starts_with("-tk") => {
                     let rest = &other[3..];
-                    let secs = parse_local_datetime(rest).ok_or(RarError::InvalidHeader(
-                        "invalid -tk date (YYYYMMDDHHMMSS)",
-                    ))?;
+                    let secs = parse_local_datetime(rest)
+                        .ok_or(RarError::InvalidHeader("invalid -tk date (YYYYMMDDHHMMSS)"))?;
                     time_opt =
                         ChTime::Explicit(UNIX_EPOCH + std::time::Duration::from_secs(secs as u64));
                 }

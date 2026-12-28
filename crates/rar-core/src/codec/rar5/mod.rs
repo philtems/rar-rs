@@ -12,8 +12,8 @@ use std::collections::VecDeque;
 use crate::codec::bitstream::BitReader;
 use crate::error::{RarError, Result};
 use crate::format::types::AlgorithmVersion;
-use filter::{apply_filter, read_filter_record, FilterRecord};
-use huffman::{read_tables, Rar5Tables};
+use filter::{apply_filter_with_scratch, read_filter_record, FilterKind, FilterRecord};
+use huffman::{read_tables, read_tables_into, Rar5Tables};
 
 fn alloc_window(size: usize) -> Result<Vec<u8>> {
     let mut v = Vec::new();
@@ -30,6 +30,7 @@ struct StreamOut<F: FnMut(&[u8]) -> Result<()>> {
     buf: Vec<u8>,
     filters: VecDeque<FilterRecord>,
     filters_applied: usize,
+    scratch: Vec<u8>,
 }
 
 impl<F: FnMut(&[u8]) -> Result<()>> StreamOut<F> {
@@ -41,22 +42,19 @@ impl<F: FnMut(&[u8]) -> Result<()>> StreamOut<F> {
             buf: Vec::new(),
             filters: VecDeque::new(),
             filters_applied: 0,
+            scratch: Vec::new(),
         }
-    }
-
-    #[inline(always)]
-    fn push_byte(&mut self, b: u8) -> Result<()> {
-        self.buf.push(b);
-        self.produced += 1;
-        if self.buf.len() >= 64 * 1024 {
-            self.drain(false)?;
-        }
-        Ok(())
     }
 
     #[inline(always)]
     fn push_bytes(&mut self, bytes: &[u8]) -> Result<()> {
         if bytes.is_empty() {
+            return Ok(());
+        }
+        if self.filters.is_empty() && self.buf.is_empty() && self.buf_start == self.produced {
+            (self.emit)(bytes)?;
+            self.produced += bytes.len() as u64;
+            self.buf_start = self.produced;
             return Ok(());
         }
         self.buf.extend_from_slice(bytes);
@@ -72,7 +70,9 @@ impl<F: FnMut(&[u8]) -> Result<()>> StreamOut<F> {
             return Ok(());
         }
         if rec.start < self.buf_start {
-            return Err(RarError::InvalidStream("filter starts before buffered output"));
+            return Err(RarError::InvalidStream(
+                "filter starts before buffered output",
+            ));
         }
         self.filters.push_back(rec);
         self.drain(false)?;
@@ -107,11 +107,12 @@ impl<F: FnMut(&[u8]) -> Result<()>> StreamOut<F> {
                             ));
                         }
                         let rec = self.filters.pop_front().unwrap();
-                        apply_filter(
+                        apply_filter_with_scratch(
                             &mut self.buf[..len],
                             rec.start,
                             rec.kind,
                             rec.channels,
+                            &mut self.scratch,
                         );
                         self.filters_applied += 1;
                         continue;
@@ -154,6 +155,7 @@ pub struct Rar5Unpacker {
     rep: [u64; 4],
     last_len: u64,
     tables: Option<Rar5Tables>,
+    tables_valid: bool,
 }
 
 impl Default for Rar5Unpacker {
@@ -181,6 +183,7 @@ impl Rar5Unpacker {
             rep: [0; 4],
             last_len: 0,
             tables: None,
+            tables_valid: false,
         }
     }
 
@@ -190,7 +193,9 @@ impl Rar5Unpacker {
         self.available = 0;
         self.rep = [0; 4];
         self.last_len = 0;
-        self.tables = None;
+        // Keep the table allocations for the next file; validity is tracked
+        // separately so a missing TablePresent record is still rejected.
+        self.tables_valid = false;
     }
 
     fn reset_window(&mut self, dict_size: u64) -> Result<()> {
@@ -321,6 +326,7 @@ impl Rar5Unpacker {
             algorithm,
             dictionary_size,
             progress,
+            1,
             |chunk| {
                 out.extend_from_slice(chunk);
                 Ok(())
@@ -338,6 +344,7 @@ impl Rar5Unpacker {
         algorithm: AlgorithmVersion,
         dictionary_size: u64,
         progress: Option<&dyn Fn(u64)>,
+        threads: usize,
         emit: F,
     ) -> Result<DecodeStats>
     where
@@ -361,6 +368,36 @@ impl Rar5Unpacker {
         if dict_size == 0 {
             return Err(RarError::InvalidHeader("zero dictionary size"));
         }
+        let file_window_start = self.pos;
+        let mut produced: u64 = 0;
+        let mut flushed: u64 = 0;
+        let max_flush = if threads > 1 {
+            2 * 1024 * 1024
+        } else {
+            256 * 1024
+        };
+        let flush_threshold = dict_size.saturating_sub(4100).min(max_flush).max(1) as u64;
+
+        if threads > 1 && packed.len() >= 1024 * 1024 {
+            if let Some(stats) = self.decode_mt_blocks(
+                packed,
+                unpacked_size,
+                dc_symbols,
+                progress,
+                threads,
+                &mut out,
+                &mut produced,
+                &mut flushed,
+                file_window_start,
+                flush_threshold,
+            )? {
+                let applied = out.finish()?;
+                if applied != stats.filters {
+                    return Err(RarError::InvalidStream("filter count mismatch"));
+                }
+                return Ok(stats);
+            }
+        }
 
         let mut pos = 0usize;
         let mut output_done = false;
@@ -368,7 +405,7 @@ impl Rar5Unpacker {
 
         while pos < packed.len() && !output_done {
             if let Some(expected) = unpacked_size {
-                if out.produced >= expected {
+                if produced >= expected {
                     break;
                 }
             }
@@ -414,144 +451,22 @@ impl Rar5Unpacker {
             } else {
                 ((block_size as usize - 1) * 8 + used_bits).min(block.len() * 8)
             };
-            let mut br = BitReader::new(block, total_bits);
-
-            if flags & 0x80 != 0 {
-                self.tables = Some(read_tables(&mut br, dc_symbols)?);
-            }
-
-            if self.tables.is_none() {
-                return Err(RarError::InvalidStream("missing Huffman tables"));
-            }
-            let tables = self.tables.as_ref().unwrap();
-
-            loop {
-                if let Some(cb) = progress {
-                    let produced = out.produced;
-                    if produced >= last_progress.saturating_add(65_536) {
-                        last_progress = produced;
-                        cb(produced);
-                    }
-                }
-                if let Some(expected) = unpacked_size {
-                    if out.produced >= expected {
-                        output_done = true;
-                        break;
-                    }
-                }
-                if br.remaining_bits() == 0 {
-                    break;
-                }
-                let sym = tables.nc.decode(&mut br)?;
-                if sym < 256 {
-                    stats.literals += 1;
-                    let b = sym as u8;
-                    let p = self.pos;
-                    self.window[p] = b;
-                    self.pos = if p + 1 == dict_size { 0 } else { p + 1 };
-                    if self.available < dict_size {
-                        self.available += 1;
-                    }
-                    if expected_allows(out.produced, unpacked_size) {
-                        out.push_byte(b)?;
-                    }
-                    continue;
-                }
-                match sym {
-                    256 => {
-                        let rec = read_filter_record(&mut br, out.produced)?;
-                        if rec.length > 0 {
-                            out.add_filter(rec)?;
-                            stats.filters += 1;
-                        }
-                    }
-                    257 => {
-                        if self.last_len > 0 {
-                            let dist = self.rep[0];
-                            if dist == 0 {
-                                return Err(RarError::InvalidStream(
-                                    "repeat last match without distance",
-                                ));
-                            }
-                            copy_match(
-                                &mut self.window,
-                                &mut self.pos,
-                                &mut self.available,
-                                dict_size,
-                                dist,
-                                self.last_len,
-                                &mut out,
-                                unpacked_size,
-                            )?;
-                            stats.matches += 1;
-                        }
-                    }
-                    258..=261 => {
-                        let k = (sym - 258) as usize;
-                        let dist = self.rep[k];
-                        for i in (1..=k).rev() {
-                            self.rep[i] = self.rep[i - 1];
-                        }
-                        self.rep[0] = dist;
-                        let slot = tables.rc.decode(&mut br)?;
-                        let len = decode_length_slot(slot as u32, &mut br)?;
-                        self.last_len = len;
-                        if len > 0 {
-                            if dist == 0 {
-                                return Err(RarError::InvalidStream("repeated distance is zero"));
-                            }
-                            copy_match(
-                                &mut self.window,
-                                &mut self.pos,
-                                &mut self.available,
-                                dict_size,
-                                dist,
-                                len,
-                                &mut out,
-                                unpacked_size,
-                            )?;
-                            stats.matches += 1;
-                        }
-                    }
-                    262..=305 => {
-                        let slot = (sym - 262) as u32;
-                        let mut len = decode_length_slot(slot, &mut br)?;
-                        let d = tables.dc.decode(&mut br)?;
-                        let dist = decode_distance(d as u64, &tables.ldc, &mut br)?;
-                        if d >= 4 {
-                            if dist > 262_144 {
-                                len += 3;
-                            } else if dist > 8_192 {
-                                len += 2;
-                            } else if dist > 256 {
-                                len += 1;
-                            }
-                        }
-                        self.rep[3] = self.rep[2];
-                        self.rep[2] = self.rep[1];
-                        self.rep[1] = self.rep[0];
-                        self.rep[0] = dist;
-                        self.last_len = len;
-                        if len > 0 {
-                            if dist == 0 {
-                                return Err(RarError::InvalidStream("zero match distance"));
-                            }
-                            copy_match(
-                                &mut self.window,
-                                &mut self.pos,
-                                &mut self.available,
-                                dict_size,
-                                dist,
-                                len,
-                                &mut out,
-                                unpacked_size,
-                            )?;
-                            stats.matches += 1;
-                        }
-                    }
-                    _ => return Err(RarError::InvalidStream("main symbol out of range")),
-                }
-            }
+            self.decode_block_direct(
+                block,
+                total_bits,
+                flags,
+                dc_symbols,
+                unpacked_size,
+                progress,
+                &mut out,
+                &mut produced,
+                &mut flushed,
+                &mut last_progress,
+                &mut stats,
+                file_window_start,
+                flush_threshold,
+                &mut output_done,
+            )?;
 
             if output_done {
                 break;
@@ -563,7 +478,7 @@ impl Rar5Unpacker {
         }
 
         if let Some(expected) = unpacked_size {
-            if out.produced != expected {
+            if produced != expected {
                 return Err(RarError::InvalidStream(
                     "unpacked size does not match header",
                 ));
@@ -573,18 +488,971 @@ impl Rar5Unpacker {
         }
 
         if let Some(cb) = progress {
-            let produced = out.produced;
             if produced != last_progress {
                 cb(produced);
             }
         }
+        flush_window_to_out(
+            &self.window,
+            dict_size,
+            file_window_start,
+            &mut flushed,
+            produced,
+            &mut out,
+        )?;
         let applied = out.finish()?;
         if applied != stats.filters {
             return Err(RarError::InvalidStream("filter count mismatch"));
         }
 
         Ok(stats)
-    }}
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_block_direct<F>(
+        &mut self,
+        block: &[u8],
+        total_bits: usize,
+        flags: u8,
+        dc_symbols: usize,
+        unpacked_size: Option<u64>,
+        progress: Option<&dyn Fn(u64)>,
+        out: &mut StreamOut<F>,
+        produced: &mut u64,
+        flushed: &mut u64,
+        last_progress: &mut u64,
+        stats: &mut DecodeStats,
+        file_window_start: usize,
+        flush_threshold: u64,
+        output_done: &mut bool,
+    ) -> Result<()>
+    where
+        F: FnMut(&[u8]) -> Result<()>,
+    {
+        let dict_size = self.window.len();
+        let mut br = BitReader::new(block, total_bits);
+
+        if flags & 0x80 != 0 {
+            if let Some(tables) = self.tables.as_mut() {
+                read_tables_into(&mut br, dc_symbols, tables)?;
+            } else {
+                self.tables = Some(read_tables(&mut br, dc_symbols)?);
+            }
+            self.tables_valid = true;
+        }
+
+        if !self.tables_valid {
+            return Err(RarError::InvalidStream("missing Huffman tables"));
+        }
+        let tables = self.tables.as_ref().unwrap();
+
+        loop {
+            if let Some(cb) = progress {
+                if *produced >= (*last_progress).saturating_add(65_536) {
+                    *last_progress = *produced;
+                    cb(*produced);
+                }
+            }
+            if let Some(expected) = unpacked_size {
+                if *produced >= expected {
+                    *output_done = true;
+                    break;
+                }
+            }
+            if br.remaining_bits() == 0 {
+                break;
+            }
+            if *produced - *flushed >= flush_threshold {
+                flush_window_to_out(
+                    &self.window,
+                    dict_size,
+                    file_window_start,
+                    &mut *flushed,
+                    *produced,
+                    out,
+                )?;
+            }
+            let sym = tables.nc.decode(&mut br)?;
+            if sym < 256 {
+                stats.literals += 1;
+                let b = sym as u8;
+                let p = self.pos;
+                self.window[p] = b;
+                self.pos = if p + 1 == dict_size { 0 } else { p + 1 };
+                if self.available < dict_size {
+                    self.available += 1;
+                }
+                if expected_allows(*produced, unpacked_size) {
+                    *produced += 1;
+                }
+                continue;
+            }
+            match sym {
+                256 => {
+                    flush_window_to_out(
+                        &self.window,
+                        dict_size,
+                        file_window_start,
+                        &mut *flushed,
+                        *produced,
+                        out,
+                    )?;
+                    let rec = read_filter_record(&mut br, *produced)?;
+                    if rec.length > 0 {
+                        out.add_filter(rec)?;
+                        stats.filters += 1;
+                    }
+                }
+                257 => {
+                    if self.last_len > 0 {
+                        let dist = self.rep[0];
+                        if dist == 0 {
+                            return Err(RarError::InvalidStream(
+                                "repeat last match without distance",
+                            ));
+                        }
+                        copy_match(
+                            &mut self.window,
+                            &mut self.pos,
+                            &mut self.available,
+                            dict_size,
+                            dist,
+                            self.last_len,
+                            &mut *produced,
+                            unpacked_size,
+                        )?;
+                        stats.matches += 1;
+                    }
+                }
+                258..=261 => {
+                    let k = (sym - 258) as usize;
+                    let dist = self.rep[k];
+                    for i in (1..=k).rev() {
+                        self.rep[i] = self.rep[i - 1];
+                    }
+                    self.rep[0] = dist;
+                    let slot = tables.rc.decode(&mut br)?;
+                    let len = decode_length_slot(slot as u32, &mut br)?;
+                    self.last_len = len;
+                    if len > 0 {
+                        if dist == 0 {
+                            return Err(RarError::InvalidStream("repeated distance is zero"));
+                        }
+                        copy_match(
+                            &mut self.window,
+                            &mut self.pos,
+                            &mut self.available,
+                            dict_size,
+                            dist,
+                            len,
+                            &mut *produced,
+                            unpacked_size,
+                        )?;
+                        stats.matches += 1;
+                    }
+                }
+                262..=305 => {
+                    let slot = (sym - 262) as u32;
+                    let mut len = decode_length_slot(slot, &mut br)?;
+                    let d = tables.dc.decode(&mut br)?;
+                    let dist = decode_distance(d as u64, &tables.ldc, &mut br)?;
+                    if d >= 4 {
+                        if dist > 262_144 {
+                            len += 3;
+                        } else if dist > 8_192 {
+                            len += 2;
+                        } else if dist > 256 {
+                            len += 1;
+                        }
+                    }
+                    self.rep[3] = self.rep[2];
+                    self.rep[2] = self.rep[1];
+                    self.rep[1] = self.rep[0];
+                    self.rep[0] = dist;
+                    self.last_len = len;
+                    if len > 0 {
+                        if dist == 0 {
+                            return Err(RarError::InvalidStream("zero match distance"));
+                        }
+                        copy_match(
+                            &mut self.window,
+                            &mut self.pos,
+                            &mut self.available,
+                            dict_size,
+                            dist,
+                            len,
+                            &mut *produced,
+                            unpacked_size,
+                        )?;
+                        stats.matches += 1;
+                    }
+                }
+                _ => return Err(RarError::InvalidStream("main symbol out of range")),
+            }
+        }
+
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decode_file_streaming<R, F>(
+        &mut self,
+        mut read_exact: R,
+        unpacked_size: Option<u64>,
+        solid: bool,
+        algorithm: AlgorithmVersion,
+        dictionary_size: u64,
+        progress: Option<&dyn Fn(u64)>,
+        threads: usize,
+        emit: F,
+    ) -> Result<DecodeStats>
+    where
+        R: FnMut(&mut [u8]) -> Result<()>,
+        F: FnMut(&[u8]) -> Result<()>,
+    {
+        let dc_symbols = match algorithm {
+            AlgorithmVersion::Unpack50 => 64usize,
+            AlgorithmVersion::Unpack70 => 80usize,
+        };
+        if solid {
+            self.resize_window_preserving(dictionary_size)?;
+        } else {
+            self.reset();
+            self.reset_window(dictionary_size)?;
+        }
+        let mut out = StreamOut::new(emit);
+        let mut stats = DecodeStats::default();
+        let dict_size = self.window.len();
+        if dict_size == 0 {
+            return Err(RarError::InvalidHeader("zero dictionary size"));
+        }
+        let file_window_start = self.pos;
+        let mut produced: u64 = 0;
+        let mut flushed: u64 = 0;
+        let max_flush = if threads > 1 {
+            2 * 1024 * 1024
+        } else {
+            256 * 1024
+        };
+        let flush_threshold = dict_size.saturating_sub(4100).min(max_flush).max(1) as u64;
+        let mut output_done = false;
+        let mut file_done = false;
+        let mut last_progress = 0u64;
+        let mut block_pool: Vec<Vec<u8>> = Vec::new();
+
+        while !output_done && !file_done {
+            if let Some(expected) = unpacked_size {
+                if produced >= expected {
+                    break;
+                }
+            }
+            // Read a bounded batch of independent blocks. With threads > 1
+            // these are tokenized in parallel, then applied in stream order.
+            let batch_cap = if threads > 1 { threads * 2 } else { 1 };
+            let mut batch: Vec<StreamBlock> = Vec::with_capacity(batch_cap);
+            let mut batch_bytes = 0usize;
+            while batch.len() < batch_cap {
+                let buffer = block_pool.pop().unwrap_or_default();
+                let block = read_stream_block(&mut read_exact, buffer)?;
+                let block_len = block.data.len();
+                let last = block.last;
+                batch.push(block);
+                batch_bytes += block_len;
+                if last {
+                    break;
+                }
+                if batch.len() > 0 && batch_bytes >= 4 * 1024 * 1024 {
+                    break;
+                }
+            }
+            if batch.is_empty() {
+                break;
+            }
+            let eligible = threads > 1
+                && batch.len() >= 2
+                && batch
+                    .iter()
+                    .all(|b| b.flags & 0x80 != 0 && b.data.len() <= 0x80000);
+            if !eligible {
+                for block in &batch {
+                    stats.blocks += 1;
+                    self.decode_block_direct(
+                        &block.data,
+                        block.total_bits,
+                        block.flags,
+                        dc_symbols,
+                        unpacked_size,
+                        progress,
+                        &mut out,
+                        &mut produced,
+                        &mut flushed,
+                        &mut last_progress,
+                        &mut stats,
+                        file_window_start,
+                        flush_threshold,
+                        &mut output_done,
+                    )?;
+                    if block.last {
+                        stats.last_block_seen = true;
+                        file_done = true;
+                    }
+                    if output_done || file_done {
+                        break;
+                    }
+                }
+            } else {
+                let mt_blocks: Vec<MtBlock<'_>> = batch
+                    .iter()
+                    .map(|b| MtBlock {
+                        data: &b.data,
+                        total_bits: b.total_bits,
+                        last: b.last,
+                    })
+                    .collect();
+                let workers = mt_blocks.len().min(threads).max(1);
+                let mut results: Vec<Option<Result<Vec<Token>>>> =
+                    (0..mt_blocks.len()).map(|_| None).collect();
+                let per = mt_blocks.len().div_ceil(workers);
+                std::thread::scope(|scope| {
+                    for (in_chunk, out_chunk) in mt_blocks.chunks(per).zip(results.chunks_mut(per))
+                    {
+                        scope.spawn(move || {
+                            let mut tables = Rar5Tables::empty();
+                            for (block, slot) in in_chunk.iter().zip(out_chunk.iter_mut()) {
+                                *slot = Some(decode_block_tokens(block, dc_symbols, &mut tables));
+                            }
+                        });
+                    }
+                });
+                let mut last_applied: Option<usize> = None;
+                for (bi, slot) in results.into_iter().enumerate() {
+                    let block = &batch[bi];
+                    let tokens = slot.ok_or(RarError::InvalidStream("worker result missing"))??;
+                    if let Some(expected) = unpacked_size {
+                        if produced >= expected {
+                            output_done = true;
+                            break;
+                        }
+                    }
+                    stats.blocks += 1;
+                    last_applied = Some(bi);
+                    let done = self.apply_tokens(
+                        &tokens,
+                        &mut stats,
+                        unpacked_size,
+                        progress,
+                        &mut out,
+                        &mut produced,
+                        &mut flushed,
+                        &mut last_progress,
+                        file_window_start,
+                        flush_threshold,
+                    )?;
+                    if done {
+                        output_done = true;
+                    }
+                    if block.last {
+                        stats.last_block_seen = true;
+                        file_done = true;
+                        break;
+                    }
+                    if output_done {
+                        break;
+                    }
+                }
+                if let Some(bi) = last_applied {
+                    let last_block = &mt_blocks[bi];
+                    let mut br = BitReader::new(last_block.data, last_block.total_bits);
+                    if let Some(tables) = self.tables.as_mut() {
+                        read_tables_into(&mut br, dc_symbols, tables)?;
+                    } else {
+                        self.tables = Some(read_tables(&mut br, dc_symbols)?);
+                    }
+                    self.tables_valid = true;
+                }
+            }
+            for block in batch {
+                block_pool.push(block.data);
+            }
+        }
+        if let Some(expected) = unpacked_size {
+            if produced != expected {
+                return Err(RarError::InvalidStream(
+                    "unpacked size does not match header",
+                ));
+            }
+        } else if !stats.last_block_seen {
+            return Err(RarError::InvalidStream("stream ended without last block"));
+        }
+        if let Some(cb) = progress {
+            if produced != last_progress {
+                cb(produced);
+            }
+        }
+        flush_window_to_out(
+            &self.window,
+            dict_size,
+            file_window_start,
+            &mut flushed,
+            produced,
+            &mut out,
+        )?;
+        let applied = out.finish()?;
+        if applied != stats.filters {
+            return Err(RarError::InvalidStream("filter count mismatch"));
+        }
+        Ok(stats)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_tokens<F>(
+        &mut self,
+        tokens: &[Token],
+        stats: &mut DecodeStats,
+        unpacked_size: Option<u64>,
+        progress: Option<&dyn Fn(u64)>,
+        out: &mut StreamOut<F>,
+        produced: &mut u64,
+        flushed: &mut u64,
+        last_progress: &mut u64,
+        file_window_start: usize,
+        flush_threshold: u64,
+    ) -> Result<bool>
+    where
+        F: FnMut(&[u8]) -> Result<()>,
+    {
+        let dict_size = self.window.len();
+        for token in tokens.iter().copied() {
+            if let Some(expected) = unpacked_size {
+                if *produced >= expected {
+                    return Ok(true);
+                }
+            }
+            if let Some(cb) = progress {
+                if *produced >= (*last_progress).saturating_add(65_536) {
+                    *last_progress = *produced;
+                    cb(*produced);
+                }
+            }
+            if *produced - *flushed >= flush_threshold {
+                flush_window_to_out(
+                    &self.window,
+                    dict_size,
+                    file_window_start,
+                    flushed,
+                    *produced,
+                    out,
+                )?;
+            }
+            match token {
+                Token::Literals { bytes, len } => {
+                    for &b in &bytes[..len as usize] {
+                        stats.literals += 1;
+                        let p = self.pos;
+                        self.window[p] = b;
+                        self.pos = if p + 1 == dict_size { 0 } else { p + 1 };
+                        if self.available < dict_size {
+                            self.available += 1;
+                        }
+                        if expected_allows(*produced, unpacked_size) {
+                            *produced += 1;
+                        }
+                    }
+                }
+                Token::Match { len, dist } => {
+                    let len = len as u64;
+                    self.rep[3] = self.rep[2];
+                    self.rep[2] = self.rep[1];
+                    self.rep[1] = self.rep[0];
+                    self.rep[0] = dist;
+                    self.last_len = len;
+                    if len > 0 {
+                        if dist == 0 {
+                            return Err(RarError::InvalidStream("zero match distance"));
+                        }
+                        copy_match(
+                            &mut self.window,
+                            &mut self.pos,
+                            &mut self.available,
+                            dict_size,
+                            dist,
+                            len,
+                            produced,
+                            unpacked_size,
+                        )?;
+                        stats.matches += 1;
+                    }
+                }
+                Token::Rep { k, len } => {
+                    let len = len as u64;
+                    let k = k as usize;
+                    let dist = self.rep[k];
+                    for i in (1..=k).rev() {
+                        self.rep[i] = self.rep[i - 1];
+                    }
+                    self.rep[0] = dist;
+                    self.last_len = len;
+                    if len > 0 {
+                        if dist == 0 {
+                            return Err(RarError::InvalidStream("repeated distance is zero"));
+                        }
+                        copy_match(
+                            &mut self.window,
+                            &mut self.pos,
+                            &mut self.available,
+                            dict_size,
+                            dist,
+                            len,
+                            produced,
+                            unpacked_size,
+                        )?;
+                        stats.matches += 1;
+                    }
+                }
+                Token::FullRep => {
+                    if self.last_len > 0 {
+                        let dist = self.rep[0];
+                        if dist == 0 {
+                            return Err(RarError::InvalidStream(
+                                "repeat last match without distance",
+                            ));
+                        }
+                        let len = self.last_len;
+                        copy_match(
+                            &mut self.window,
+                            &mut self.pos,
+                            &mut self.available,
+                            dict_size,
+                            dist,
+                            len,
+                            produced,
+                            unpacked_size,
+                        )?;
+                        stats.matches += 1;
+                    }
+                }
+                Token::Filter {
+                    delta,
+                    length,
+                    kind,
+                    channels,
+                } => {
+                    flush_window_to_out(
+                        &self.window,
+                        dict_size,
+                        file_window_start,
+                        flushed,
+                        *produced,
+                        out,
+                    )?;
+                    let rec = FilterRecord {
+                        start: (*produced).saturating_add(delta),
+                        length,
+                        kind,
+                        channels,
+                    };
+                    out.add_filter(rec)?;
+                    stats.filters += 1;
+                }
+            }
+        }
+        Ok(unpacked_size.is_some_and(|expected| *produced >= expected))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_mt_blocks<F>(
+        &mut self,
+        packed: &[u8],
+        unpacked_size: Option<u64>,
+        dc_symbols: usize,
+        progress: Option<&dyn Fn(u64)>,
+        threads: usize,
+        out: &mut StreamOut<F>,
+        produced: &mut u64,
+        flushed: &mut u64,
+        file_window_start: usize,
+        flush_threshold: u64,
+    ) -> Result<Option<DecodeStats>>
+    where
+        F: FnMut(&[u8]) -> Result<()>,
+    {
+        let Some(blocks) = parse_mt_blocks(packed)? else {
+            return Ok(None);
+        };
+        let dict_size = self.window.len();
+        if dict_size == 0 {
+            return Err(RarError::InvalidHeader("zero dictionary size"));
+        }
+        let mut stats = DecodeStats::default();
+        let mut last_progress = 0u64;
+        let mut output_done = false;
+        let mut file_done = false;
+        let mut idx = 0usize;
+        let mut last_processed: Option<MtBlock<'_>> = None;
+        while idx < blocks.len() && !output_done && !file_done {
+            let mut batch_end = idx;
+            let mut batch_bytes = 0usize;
+            while batch_end < blocks.len() && batch_end - idx < threads * 2 {
+                let b = &blocks[batch_end];
+                if batch_end > idx && batch_bytes + b.data.len() > 4 * 1024 * 1024 {
+                    break;
+                }
+                batch_bytes += b.data.len();
+                batch_end += 1;
+            }
+            let batch = &blocks[idx..batch_end];
+            let workers = batch.len().min(threads).max(1);
+            let mut results: Vec<Option<Result<Vec<Token>>>> =
+                (0..batch.len()).map(|_| None).collect();
+            if workers <= 1 {
+                let mut tables = Rar5Tables::empty();
+                for (i, block) in batch.iter().enumerate() {
+                    results[i] = Some(decode_block_tokens(block, dc_symbols, &mut tables));
+                }
+            } else {
+                let per = (batch.len() + workers - 1) / workers;
+                std::thread::scope(|scope| {
+                    for (in_chunk, out_chunk) in batch.chunks(per).zip(results.chunks_mut(per)) {
+                        scope.spawn(move || {
+                            let mut tables = Rar5Tables::empty();
+                            for (block, slot) in in_chunk.iter().zip(out_chunk.iter_mut()) {
+                                *slot = Some(decode_block_tokens(block, dc_symbols, &mut tables));
+                            }
+                        });
+                    }
+                });
+            }
+            for (bi, slot) in results.into_iter().enumerate() {
+                let block = batch[bi];
+                let tokens = slot.ok_or(RarError::InvalidStream("worker result missing"))??;
+                stats.blocks += 1;
+                if let Some(cb) = progress {
+                    if *produced >= last_progress.saturating_add(65_536) {
+                        last_progress = *produced;
+                        cb(*produced);
+                    }
+                }
+                if let Some(expected) = unpacked_size {
+                    if *produced >= expected {
+                        output_done = true;
+                        break;
+                    }
+                }
+                last_processed = Some(block);
+                let done = self.apply_tokens(
+                    &tokens,
+                    &mut stats,
+                    unpacked_size,
+                    progress,
+                    out,
+                    produced,
+                    flushed,
+                    &mut last_progress,
+                    file_window_start,
+                    flush_threshold,
+                )?;
+                if done {
+                    output_done = true;
+                }
+                if block.last {
+                    stats.last_block_seen = true;
+                    file_done = true;
+                    break;
+                }
+                if output_done {
+                    break;
+                }
+            }
+            idx = batch_end;
+        }
+        if let Some(expected) = unpacked_size {
+            if *produced != expected {
+                return Err(RarError::InvalidStream(
+                    "unpacked size does not match header",
+                ));
+            }
+        } else if !stats.last_block_seen {
+            return Err(RarError::InvalidStream("stream ended without last block"));
+        }
+        if let Some(cb) = progress {
+            if *produced != last_progress {
+                cb(*produced);
+            }
+        }
+        flush_window_to_out(
+            &self.window,
+            dict_size,
+            file_window_start,
+            flushed,
+            *produced,
+            out,
+        )?;
+        if let Some(last_block) = last_processed {
+            let mut br = BitReader::new(last_block.data, last_block.total_bits);
+            if let Some(tables) = self.tables.as_mut() {
+                read_tables_into(&mut br, dc_symbols, tables)?;
+            } else {
+                self.tables = Some(read_tables(&mut br, dc_symbols)?);
+            }
+            self.tables_valid = true;
+        }
+        Ok(Some(stats))
+    }
+}
+
+struct StreamBlock {
+    data: Vec<u8>,
+    total_bits: usize,
+    flags: u8,
+    last: bool,
+}
+
+fn read_stream_block<R>(read_exact: &mut R, mut data: Vec<u8>) -> Result<StreamBlock>
+where
+    R: FnMut(&mut [u8]) -> Result<()>,
+{
+    let mut header = [0u8; 2];
+    read_exact(&mut header)?;
+    let flags = header[0];
+    let checksum = header[1];
+    let size_field = ((flags >> 3) & 3) as usize;
+    if size_field == 3 {
+        return Err(RarError::InvalidStream("invalid block size field"));
+    }
+    let size_bytes = size_field + 1;
+    let mut size_buf = [0u8; 3];
+    read_exact(&mut size_buf[..size_bytes])?;
+    let mut block_size: u64 = 0;
+    let mut checksum_calc = 0x5Au8 ^ flags;
+    for (i, &b) in size_buf[..size_bytes].iter().enumerate() {
+        checksum_calc ^= b;
+        block_size |= (b as u64) << (8 * i);
+    }
+    if checksum_calc != checksum {
+        return Err(RarError::InvalidStream("block checksum mismatch"));
+    }
+    let block_size_usize =
+        usize::try_from(block_size).map_err(|_| RarError::LimitExceeded("block size"))?;
+    data.clear();
+    if data.capacity() < block_size_usize {
+        data.try_reserve_exact(block_size_usize)
+            .map_err(|_| RarError::LimitExceeded("block allocation"))?;
+    }
+    data.resize(block_size_usize, 0);
+    if block_size_usize > 0 {
+        read_exact(&mut data)?;
+    }
+    let used_bits = (flags & 7) as usize + 1;
+    let total_bits = if block_size == 0 {
+        0
+    } else {
+        ((block_size_usize - 1) * 8 + used_bits).min(data.len() * 8)
+    };
+    Ok(StreamBlock {
+        data,
+        total_bits,
+        flags,
+        last: flags & 0x40 != 0,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct MtBlock<'a> {
+    data: &'a [u8],
+    total_bits: usize,
+    last: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Token {
+    Literals {
+        bytes: [u8; 8],
+        len: u8,
+    },
+    Match {
+        len: u16,
+        dist: u64,
+    },
+    Rep {
+        k: u8,
+        len: u16,
+    },
+    FullRep,
+    Filter {
+        delta: u64,
+        length: u64,
+        kind: FilterKind,
+        channels: u8,
+    },
+}
+
+fn parse_mt_blocks<'a>(packed: &'a [u8]) -> Result<Option<Vec<MtBlock<'a>>>> {
+    let mut blocks = Vec::new();
+    let mut pos = 0usize;
+    let mut saw_last = false;
+    while pos < packed.len() {
+        if pos + 2 > packed.len() {
+            return Err(RarError::Truncated("block header"));
+        }
+        let flags = packed[pos];
+        let checksum = packed[pos + 1];
+        let size_field = ((flags >> 3) & 3) as usize;
+        if size_field == 3 {
+            return Err(RarError::InvalidStream("invalid block size field"));
+        }
+        let size_bytes = size_field + 1;
+        let header_end = pos + 2 + size_bytes;
+        if header_end > packed.len() {
+            return Err(RarError::Truncated("block header"));
+        }
+        let mut block_size: u64 = 0;
+        let mut checksum_calc = 0x5Au8 ^ flags;
+        for (i, &b) in packed[pos + 2..header_end].iter().enumerate() {
+            checksum_calc ^= b;
+            block_size |= (b as u64) << (8 * i);
+        }
+        if checksum_calc != checksum {
+            return Err(RarError::InvalidStream("block checksum mismatch"));
+        }
+        let data_start = header_end;
+        let block_size_usize =
+            usize::try_from(block_size).map_err(|_| RarError::LimitExceeded("block size"))?;
+        let data_end = data_start
+            .checked_add(block_size_usize)
+            .ok_or(RarError::LimitExceeded("block size"))?;
+        if data_end > packed.len() {
+            return Err(RarError::Truncated("block data"));
+        }
+        let used_bits = (flags & 7) as usize + 1;
+        let total_bits = if block_size == 0 {
+            0
+        } else {
+            ((block_size as usize - 1) * 8 + used_bits).min(block_size_usize * 8)
+        };
+        if flags & 0x80 == 0 || block_size_usize > 0x80000 {
+            return Ok(None);
+        }
+        blocks.push(MtBlock {
+            data: &packed[data_start..data_end],
+            total_bits,
+            last: flags & 0x40 != 0,
+        });
+        pos = data_end;
+        if flags & 0x40 != 0 {
+            saw_last = true;
+            break;
+        }
+    }
+    if blocks.len() < 2 || !saw_last {
+        return Ok(None);
+    }
+    Ok(Some(blocks))
+}
+
+fn decode_block_tokens(
+    block: &MtBlock<'_>,
+    dc_symbols: usize,
+    tables: &mut Rar5Tables,
+) -> Result<Vec<Token>> {
+    let mut br = BitReader::new(block.data, block.total_bits);
+    read_tables_into(&mut br, dc_symbols, tables)?;
+    let mut tokens = Vec::with_capacity(block.data.len() / 8 + 16);
+    let mut lit_buf = [0u8; 8];
+    let mut lit_len = 0usize;
+    loop {
+        if br.remaining_bits() == 0 {
+            break;
+        }
+        let sym = tables.nc.decode(&mut br)?;
+        if sym < 256 {
+            lit_buf[lit_len] = sym as u8;
+            lit_len += 1;
+            if lit_len == 8 {
+                tokens.push(Token::Literals {
+                    bytes: lit_buf,
+                    len: 8,
+                });
+                lit_len = 0;
+            }
+            continue;
+        }
+        if lit_len > 0 {
+            tokens.push(Token::Literals {
+                bytes: lit_buf,
+                len: lit_len as u8,
+            });
+            lit_len = 0;
+        }
+        match sym {
+            256 => {
+                let rec = read_filter_record(&mut br, 0)?;
+                if rec.length > 0 {
+                    tokens.push(Token::Filter {
+                        delta: rec.start,
+                        length: rec.length,
+                        kind: rec.kind,
+                        channels: rec.channels,
+                    });
+                }
+            }
+            257 => tokens.push(Token::FullRep),
+            258..=261 => {
+                let k = (sym - 258) as u8;
+                let slot = tables.rc.decode(&mut br)?;
+                let len = decode_length_slot(slot as u32, &mut br)?;
+                tokens.push(Token::Rep { k, len: len as u16 });
+            }
+            262..=305 => {
+                let slot = (sym - 262) as u32;
+                let mut len = decode_length_slot(slot, &mut br)?;
+                let d = tables.dc.decode(&mut br)?;
+                let dist = decode_distance(d as u64, &tables.ldc, &mut br)?;
+                if d >= 4 {
+                    if dist > 262_144 {
+                        len += 3;
+                    } else if dist > 8_192 {
+                        len += 2;
+                    } else if dist > 256 {
+                        len += 1;
+                    }
+                }
+                tokens.push(Token::Match {
+                    len: len as u16,
+                    dist,
+                });
+            }
+            _ => return Err(RarError::InvalidStream("main symbol out of range")),
+        }
+    }
+    if lit_len > 0 {
+        tokens.push(Token::Literals {
+            bytes: lit_buf,
+            len: lit_len as u8,
+        });
+    }
+    Ok(tokens)
+}
+
+fn flush_window_to_out<F: FnMut(&[u8]) -> Result<()>>(
+    window: &[u8],
+    dict_size: usize,
+    file_window_start: usize,
+    flushed: &mut u64,
+    produced: u64,
+    out: &mut StreamOut<F>,
+) -> Result<()> {
+    let pow2 = dict_size.is_power_of_two();
+    let mask = dict_size - 1;
+    while *flushed < produced {
+        let rel = (*flushed as usize).wrapping_add(file_window_start);
+        let off = if pow2 { rel & mask } else { rel % dict_size };
+        let want = (produced - *flushed) as usize;
+        let chunk = want.min(dict_size - off);
+        out.push_bytes(&window[off..off + chunk])?;
+        *flushed += chunk as u64;
+    }
+    Ok(())
+}
 
 #[inline(always)]
 fn expected_allows(produced: u64, expected: Option<u64>) -> bool {
@@ -624,90 +1492,96 @@ fn decode_distance(d: u64, ldc: &huffman::HuffmanCode, r: &mut BitReader<'_>) ->
 }
 
 #[allow(clippy::too_many_arguments)]
-fn copy_match<F: FnMut(&[u8]) -> Result<()>>(
+fn copy_match(
     window: &mut [u8],
     pos: &mut usize,
     available: &mut usize,
     dict_size: usize,
     dist: u64,
     len: u64,
-    out: &mut StreamOut<F>,
+    produced: &mut u64,
     expected: Option<u64>,
 ) -> Result<()> {
-    if dist == 0 || dist > dict_size as u64 {
-        // Invalid distances: UnRAR emits zeros when the source lies outside the
-        // produced history. We match that behaviour only for distances that fit
-        // in the dictionary but precede the produced data; larger ones are errors.
-        if dist > dict_size as u64 {
-            return Err(RarError::InvalidStream("match distance exceeds dictionary"));
-        }
+    if dist > dict_size as u64 {
+        return Err(RarError::InvalidStream("match distance exceeds dictionary"));
     }
     let valid = dist <= *available as u64;
     let emit_limit = match expected {
-        Some(e) => e.saturating_sub(out.produced),
+        Some(e) => e.saturating_sub(*produced),
         None => u64::MAX,
     };
-    let mut to_emit = emit_limit.min(len);
-    let mut remaining = len;
-    let mut tmp = [0u8; 4096];
+    *produced += len.min(emit_limit);
+    let len_usize = usize::try_from(len).map_err(|_| RarError::LimitExceeded("match length"))?;
+    let add = len.min(dict_size as u64) as usize;
     if dict_size.is_power_of_two() {
         let mask = dict_size - 1;
-        let mut src = (*pos + dict_size - ((dist as usize) & mask)) & mask;
-        while remaining > 0 {
-            let chunk = remaining.min(tmp.len() as u64) as usize;
-            let n_emit = to_emit.min(chunk as u64) as usize;
-            if valid {
-                for i in 0..chunk {
-                    let b = window[src];
-                    let p = *pos;
-                    window[p] = b;
-                    src = (src + 1) & mask;
-                    *pos = (p + 1) & mask;
-                    if i < n_emit {
-                        tmp[i] = b;
-                    }
+        let dst = *pos;
+        let dist_usize = dist as usize;
+        let src = (dst + dict_size - (dist_usize & mask)) & mask;
+        if valid {
+            if dst + len_usize <= dict_size {
+                if dist_usize > 0
+                    && src + len_usize <= dict_size
+                    && (dst + len_usize <= src || src + len_usize <= dst)
+                {
+                    window.copy_within(src..src + len_usize, dst);
+                    *pos = (dst + len_usize) & mask;
+                    *available = (*available).saturating_add(add).min(dict_size);
+                    return Ok(());
                 }
-            } else {
-                for i in 0..chunk {
-                    let p = *pos;
-                    window[p] = 0;
-                    src = (src + 1) & mask;
-                    *pos = (p + 1) & mask;
-                    if i < n_emit {
-                        tmp[i] = 0;
+                if dist_usize > 0 && dist_usize < len_usize && dist_usize <= dst {
+                    window.copy_within(src..dst, dst);
+                    let mut filled = dist_usize;
+                    while filled < len_usize {
+                        let chunk = (len_usize - filled).min(filled);
+                        window.copy_within(dst..dst + chunk, dst + filled);
+                        filled += chunk;
                     }
+                    *pos = (dst + len_usize) & mask;
+                    *available = (*available).saturating_add(add).min(dict_size);
+                    return Ok(());
                 }
             }
-            if n_emit > 0 {
-                out.push_bytes(&tmp[..n_emit])?;
-                to_emit -= n_emit as u64;
-            }
-            remaining -= chunk as u64;
+        } else if dst + len_usize <= dict_size {
+            window[dst..dst + len_usize].fill(0);
+            *pos = (dst + len_usize) & mask;
+            *available = (*available).saturating_add(add).min(dict_size);
+            return Ok(());
         }
+        let mut d = dst;
+        let mut s = src;
+        if valid {
+            let mut remaining = len_usize;
+            while remaining > 0 {
+                let b = window[s];
+                window[d] = b;
+                s = (s + 1) & mask;
+                d = (d + 1) & mask;
+                remaining -= 1;
+            }
+        } else {
+            let mut remaining = len_usize;
+            while remaining > 0 {
+                window[d] = 0;
+                d = (d + 1) & mask;
+                remaining -= 1;
+            }
+        }
+        *pos = d;
     } else {
         let dist_mod = (dist as usize) % dict_size;
         let mut src = (*pos + dict_size - dist_mod) % dict_size;
+        let mut d = *pos;
+        let mut remaining = len_usize;
         while remaining > 0 {
-            let chunk = remaining.min(tmp.len() as u64) as usize;
-            let n_emit = to_emit.min(chunk as u64) as usize;
-            for i in 0..chunk {
-                let b = if valid { window[src] } else { 0 };
-                let p = *pos;
-                window[p] = b;
-                src = if src + 1 == dict_size { 0 } else { src + 1 };
-                *pos = if p + 1 == dict_size { 0 } else { p + 1 };
-                if i < n_emit {
-                    tmp[i] = b;
-                }
-            }
-            if n_emit > 0 {
-                out.push_bytes(&tmp[..n_emit])?;
-                to_emit -= n_emit as u64;
-            }
-            remaining -= chunk as u64;
+            let b = if valid { window[src] } else { 0 };
+            window[d] = b;
+            src = if src + 1 == dict_size { 0 } else { src + 1 };
+            d = if d + 1 == dict_size { 0 } else { d + 1 };
+            remaining -= 1;
         }
+        *pos = d;
     }
-    let add = len.min(dict_size as u64) as usize;
     *available = (*available).saturating_add(add).min(dict_size);
     Ok(())
 }
@@ -770,58 +1644,46 @@ mod tests {
 
     #[test]
     fn copy_match_overlap_and_zero_history() {
-        // window size 8, write "ab", then match dist=2 len=5 -> "ababab"
+        // window size 8, write "ab", then match dist=2 len=5 -> "abababa"
         let mut window = vec![0u8; 8];
         let mut pos = 0usize;
         let mut available = 0usize;
+        let mut produced = 0u64;
         for &b in b"ab" {
             window[pos] = b;
             pos = (pos + 1) % 8;
             available += 1;
+            produced += 1;
         }
-        let mut collected = Vec::new();
-        {
-            let mut out = StreamOut::new(|chunk| {
-                collected.extend_from_slice(chunk);
-                Ok(())
-            });
-            out.push_byte(b'a').unwrap();
-            out.push_byte(b'b').unwrap();
-            copy_match(
-                &mut window,
-                &mut pos,
-                &mut available,
-                8,
-                2,
-                5,
-                &mut out,
-                None,
-            )
-            .unwrap();
-            out.finish().unwrap();
-        }
-        assert_eq!(&collected, b"abababa");
+        copy_match(
+            &mut window,
+            &mut pos,
+            &mut available,
+            8,
+            2,
+            5,
+            &mut produced,
+            None,
+        )
+        .unwrap();
+        assert_eq!(produced, 7);
+        assert_eq!(&window[..7], b"abababa");
         // Match beyond history (distance 8, only 7 bytes available) emits zeros.
-        let mut out2 = Vec::new();
-        {
-            let mut out = StreamOut::new(|chunk| {
-                out2.extend_from_slice(chunk);
-                Ok(())
-            });
-            copy_match(
-                &mut window,
-                &mut pos,
-                &mut available,
-                8,
-                8,
-                3,
-                &mut out,
-                None,
-            )
-            .unwrap();
-            out.finish().unwrap();
-        }
-        assert_eq!(out2, [0u8, 0, 0]);
+        copy_match(
+            &mut window,
+            &mut pos,
+            &mut available,
+            8,
+            8,
+            3,
+            &mut produced,
+            None,
+        )
+        .unwrap();
+        assert_eq!(produced, 10);
+        assert_eq!(window[7], 0);
+        assert_eq!(window[0], 0);
+        assert_eq!(window[1], 0);
     }
 
     struct BitWriter {
