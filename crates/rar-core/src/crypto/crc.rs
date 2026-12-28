@@ -40,7 +40,25 @@ const fn make_crc64_table() -> [u64; 256] {
     table
 }
 
+const fn make_crc32_tables8() -> [[u32; 256]; 8] {
+    let t0 = make_crc32_table();
+    let mut tables = [[0u32; 256]; 8];
+    tables[0] = t0;
+    let mut k = 1usize;
+    while k < 8 {
+        let mut i = 0usize;
+        while i < 256 {
+            let c = tables[k - 1][i];
+            tables[k][i] = t0[(c & 0xFF) as usize] ^ (c >> 8);
+            i += 1;
+        }
+        k += 1;
+    }
+    tables
+}
+
 pub(crate) static CRC32_TABLE: [u32; 256] = make_crc32_table();
+static CRC32_TABLES8: [[u32; 256]; 8] = make_crc32_tables8();
 static CRC64_TABLE: [u64; 256] = make_crc64_table();
 
 /// Standard CRC-32 (reflected polynomial 0xEDB88320, init and xorout FFFFFFFF).
@@ -50,8 +68,21 @@ pub fn crc32(data: &[u8]) -> u32 {
 
 /// Incremental CRC-32 without final inversion.
 pub fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
-    for &b in data {
-        crc = CRC32_TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+    let mut chunks = data.chunks_exact(8);
+    for c in &mut chunks {
+        let one = crc
+            ^ u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        crc = CRC32_TABLES8[7][(one & 0xFF) as usize]
+            ^ CRC32_TABLES8[6][((one >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES8[5][((one >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES8[4][((one >> 24) & 0xFF) as usize]
+            ^ CRC32_TABLES8[3][c[4] as usize]
+            ^ CRC32_TABLES8[2][c[5] as usize]
+            ^ CRC32_TABLES8[1][c[6] as usize]
+            ^ CRC32_TABLES8[0][c[7] as usize];
+    }
+    for &b in chunks.remainder() {
+        crc = CRC32_TABLES8[0][((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
     }
     crc
 }

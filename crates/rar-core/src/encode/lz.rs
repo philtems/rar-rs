@@ -10,7 +10,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use crate::codec::bitwriter::BitWriter;
-use crate::codec::rar5::filter::FilterKind;
+use crate::codec::rar5::filter::{FilterKind, FilterRecord};
 use crate::encode::filter::{
     apply_encoder_filters_for_method, kind_code, EncoderFilterOptions,
 };
@@ -20,10 +20,17 @@ pub const DICT_SIZE: u32 = 1 << 20; // 1 MiB default for standalone encoder/test
 pub const MIN_DICT_SIZE: u32 = 128 * 1024;
 pub const MAX_DICT_SIZE: u32 = 2 * 1024 * 1024 * 1024;
 const MAX_MATCH: usize = 4097;
-const HASH_BITS: usize = 20;
+const HASH_BITS: usize = 22;
 const HASH_SIZE: usize = 1 << HASH_BITS;
 const HASH_DEPTH: usize = 128;
 const HASH_KEEP: usize = 256;
+const KEY_TABLE_BUCKETS_BITS: usize = 21;
+const KEY_TABLE_SLOTS: usize = 1 << (KEY_TABLE_BUCKETS_BITS + 1);
+
+#[inline(always)]
+fn key_bucket(key: u32) -> usize {
+    ((key.wrapping_mul(0x9E37_79B1) >> (32 - KEY_TABLE_BUCKETS_BITS)) as usize) << 1
+}
 const PARSE_WINDOW: usize = 8192;
 const PARSE_MASK: usize = PARSE_WINDOW - 1;
 const BLOCK_BITS_LIMIT: usize = 1 << 20; // 128 KiB per block
@@ -39,6 +46,76 @@ const LDC_SIZE: usize = 16;
 const RC_SIZE: usize = 44;
 const BC_SYMBOLS: usize = 20;
 const MAX_CODE_LEN: usize = 15;
+
+#[derive(Clone, Copy)]
+struct LenSlotInfo {
+    slot: u16,
+    extra_bits: u8,
+    extra: u16,
+}
+
+const fn build_length_slot_table() -> [LenSlotInfo; MAX_MATCH + 1] {
+    let zero = LenSlotInfo {
+        slot: 0,
+        extra_bits: 0,
+        extra: 0,
+    };
+    let mut table = [zero; MAX_MATCH + 1];
+    let mut len = 2usize;
+    while len <= MAX_MATCH {
+        let l = len as u32;
+        let mut slot = 0u32;
+        let mut bits = 0u32;
+        let mut extra = 0u32;
+        if l <= 9 {
+            slot = l - 2;
+        } else {
+            let mut k = 1u32;
+            let mut done = false;
+            while k <= 9 && !done {
+                let mut j = 0u32;
+                while j < 4 {
+                    let base = 2 + ((4 + j) << k);
+                    let range = 1u32 << k;
+                    if l >= base && l < base + range {
+                        slot = 4 * k + 4 + j;
+                        bits = k;
+                        extra = l - base;
+                        done = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                k += 1;
+            }
+        }
+        table[len] = LenSlotInfo {
+            slot: slot as u16,
+            extra_bits: bits as u8,
+            extra: extra as u16,
+        };
+        len += 1;
+    }
+    table
+}
+
+const LEN_SLOT_TABLE: [LenSlotInfo; MAX_MATCH + 1] = build_length_slot_table();
+
+const fn build_dist_cost_table() -> [u64; 32] {
+    let mut table = [0u64; 32];
+    let mut bits = 0usize;
+    while bits < 32 {
+        table[bits] = if bits <= 3 {
+            bits as u64
+        } else {
+            (bits - 4) as u64 + COST_LDC
+        };
+        bits += 1;
+    }
+    table
+}
+
+const DIST_COST_BY_BITS: [u64; 32] = build_dist_cost_table();
 
 #[derive(Debug, Clone, Copy)]
 enum Sym {
@@ -387,7 +464,13 @@ fn encode_block(bw: &mut BitWriter, block: &[Sym]) {
     }
 }
 
+#[inline(always)]
 fn length_slot(len: u32) -> (u32, u32, u32) {
+    let idx = len as usize;
+    if len >= 2 && idx <= MAX_MATCH {
+        let info = LEN_SLOT_TABLE[idx];
+        return (info.slot as u32, info.extra_bits as u32, info.extra as u32);
+    }
     if len <= 9 {
         return (len - 2, 0, 0);
     }
@@ -403,45 +486,64 @@ fn length_slot(len: u32) -> (u32, u32, u32) {
     unreachable!("length out of range: {len}")
 }
 
+#[inline(always)]
+fn length_extra_bits(len: u32) -> u64 {
+    let idx = len as usize;
+    if len >= 2 && idx <= MAX_MATCH {
+        LEN_SLOT_TABLE[idx].extra_bits as u64
+    } else {
+        length_slot(len).1 as u64
+    }
+}
+
+#[inline(always)]
 fn distance_adjust(dist: u32) -> u32 {
     (dist > 256) as u32 + (dist > 8192) as u32 + (dist > 262_144) as u32
 }
 
+#[inline(always)]
 fn distance_slot(dist: u32) -> (u32, u32, u32, u32) {
     if dist <= 4 {
         return (dist - 1, 0, 0, 0);
     }
-    for d in 4..64u32 {
-        let bits = d / 2 - 1;
-        let base = 1 + ((2 | (d & 1)) << bits);
-        let range = 1u32 << bits;
-        if dist >= base && dist < base + range {
-            let extra = dist - base;
-            if bits <= 3 {
-                return (d, bits, extra, 0);
-            } else {
-                return (d, bits, extra >> 4, extra & 15);
-            }
-        }
+    let z = dist - 1;
+    let bits = 31 - z.leading_zeros() - 1;
+    let even_base = 1u32 + (2u32 << bits);
+    let odd_base = 1u32 + (3u32 << bits);
+    let (slot, base) = if dist < odd_base {
+        (2 * (bits + 1), even_base)
+    } else {
+        (2 * (bits + 1) + 1, odd_base)
+    };
+    let extra = dist - base;
+    if bits <= 3 {
+        (slot, bits, extra, 0)
+    } else {
+        (slot, bits, extra >> 4, extra & 15)
     }
-    unreachable!("distance out of range: {dist}")
 }
 
+#[inline(always)]
+fn distance_bits(dist: u32) -> u32 {
+    if dist <= 4 {
+        0
+    } else {
+        let z = dist - 1;
+        31 - z.leading_zeros() - 1
+    }
+}
+
+#[inline(always)]
 fn match_new_cost(len: u32, dist: u32) -> u64 {
     let base_len = len - distance_adjust(dist);
-    let (_, length_bits, _) = length_slot(base_len);
-    let (_, dist_bits, _, _) = distance_slot(dist);
-    let dist_cost = if dist_bits <= 3 {
-        dist_bits as u64
-    } else {
-        (dist_bits - 4) as u64 + COST_LDC
-    };
-    COST_NC + length_bits as u64 + COST_DC + dist_cost
+    let length_bits = length_extra_bits(base_len);
+    let dist_bits = distance_bits(dist) as usize;
+    COST_NC + length_bits + COST_DC + DIST_COST_BY_BITS[dist_bits]
 }
 
+#[inline(always)]
 fn match_rep_cost(len: u32) -> u64 {
-    let (_, length_bits, _) = length_slot(len);
-    COST_NC + length_bits as u64 + COST_RC
+    COST_NC + length_extra_bits(len) + COST_RC
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -463,38 +565,30 @@ impl Choice {
     }
 }
 
-fn push_candidate_lengths(out: &mut Vec<usize>, lo: usize, hi: usize) {
+#[inline(always)]
+fn candidate_lengths(lo: usize, hi: usize, out: &mut [usize; 8]) -> usize {
     if lo > hi {
-        return;
+        return 0;
     }
     if hi - lo < 8 {
-        for len in lo..=hi {
-            out.push(len);
+        let mut n = 0usize;
+        let mut len = lo;
+        while len <= hi {
+            out[n] = len;
+            n += 1;
+            len += 1;
         }
+        n
     } else {
-        out.push(lo);
-        out.push(lo + 1);
-        out.push(lo + 2);
-        for len in (hi - 4)..=hi {
-            out.push(len);
-        }
-    }
-}
-
-fn relax_state(
-    cost_ring: &mut [u64],
-    reps_ring: &mut [[u32; 4]],
-    choice_ring: &mut [Choice],
-    pos: usize,
-    cost: u64,
-    reps: [u32; 4],
-    choice: Choice,
-) {
-    let idx = pos & PARSE_MASK;
-    if cost < cost_ring[idx] {
-        cost_ring[idx] = cost;
-        reps_ring[idx] = reps;
-        choice_ring[idx] = choice;
+        out[0] = lo;
+        out[1] = lo + 1;
+        out[2] = lo + 2;
+        out[3] = hi - 4;
+        out[4] = hi - 3;
+        out[5] = hi - 2;
+        out[6] = hi - 1;
+        out[7] = hi;
+        8
     }
 }
 
@@ -522,45 +616,147 @@ fn symbol_output_len(sym: Sym) -> u64 {
     }
 }
 
-fn inject_filter_records(
-    symbols: Vec<Sym>,
-    records: &[crate::codec::rar5::filter::FilterRecord],
-) -> Vec<Sym> {
-    if records.is_empty() {
-        return symbols;
+/// Compact storage for the optimal parser's per-position decisions.
+/// 5 bytes/position when the dictionary fits in 25 bits (<= 32 MiB - 1),
+/// 6 bytes/position otherwise (up to u32 distances).
+struct PackedChoices {
+    data: Vec<u8>,
+    width: usize,
+}
+
+impl PackedChoices {
+    fn new(capacity: usize, dict_size: usize) -> Self {
+        let width = if dict_size <= ((1usize << 25) - 1) { 5 } else { 6 };
+        Self {
+            data: Vec::with_capacity(capacity.saturating_mul(width)),
+            width,
+        }
     }
-    let mut out = Vec::with_capacity(symbols.len() + records.len());
-    let mut out_pos = 0u64;
-    let mut rec_idx = 0usize;
-    for sym in symbols {
+
+    #[inline]
+    fn push(&mut self, choice: Choice) {
+        let value: u64 = match choice.kind {
+            2 => choice.dist as u64,
+            _ => choice.k as u64,
+        };
+        let packed = (choice.kind as u64)
+            | (((choice.len as u64) & 0x1FFF) << 2)
+            | (value << 15);
+        let bytes = packed.to_le_bytes();
+        self.data.extend_from_slice(&bytes[..self.width]);
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> Choice {
+        let off = index * self.width;
+        let mut bytes = [0u8; 8];
+        bytes[..self.width].copy_from_slice(&self.data[off..off + self.width]);
+        let packed = u64::from_le_bytes(bytes);
+        let kind = (packed & 3) as u8;
+        let len = ((packed >> 2) & 0x1FFF) as u16;
+        let value = (packed >> 15) as u32;
+        match kind {
+            0 => Choice::literal(value as u8),
+            1 => Choice {
+                kind: 1,
+                k: value as u8,
+                len,
+                dist: 0,
+            },
+            _ => Choice {
+                kind: 2,
+                k: 0,
+                len,
+                dist: value,
+            },
+        }
+    }
+}
+
+/// Streaming RAR5 symbol sink: injects filter records, splits blocks at the
+/// exact same bit-cost boundaries as before and encodes each block as soon as
+/// the next one starts (only one bounded block remains pending).
+struct SymbolSink<'r> {
+    out: Vec<u8>,
+    block: Vec<Sym>,
+    est_bits: usize,
+    out_pos: u64,
+    records: &'r [FilterRecord],
+    rec_idx: usize,
+}
+
+impl<'r> SymbolSink<'r> {
+    fn new(records: &'r [FilterRecord]) -> Self {
+        Self {
+            out: Vec::new(),
+            block: Vec::new(),
+            est_bits: 0,
+            out_pos: 0,
+            records,
+            rec_idx: 0,
+        }
+    }
+
+    fn push_raw(&mut self, sym: Sym) {
+        let cost = estimated_symbol_bits(sym);
+        if !self.block.is_empty() && self.est_bits.saturating_add(cost) > BLOCK_BITS_LIMIT {
+            self.flush(false);
+        }
+        self.block.push(sym);
+        self.est_bits = self.est_bits.saturating_add(cost);
+    }
+
+    fn flush(&mut self, last: bool) {
+        let mut bw = BitWriter::new();
+        encode_block(&mut bw, &self.block);
+        let (data, used) = bw.finish();
+        self.out.extend_from_slice(&build_block(data, used, true, last));
+        self.block.clear();
+        self.est_bits = 0;
+    }
+
+    fn emit(&mut self, sym: Sym) {
         let sym_len = symbol_output_len(sym);
-        while rec_idx < records.len() && records[rec_idx].start <= out_pos + sym_len {
-            let rec = &records[rec_idx];
-            let delta = rec.start.saturating_sub(out_pos);
-            debug_assert!(rec.start >= out_pos);
-            out.push(Sym::Filter {
+        while self.rec_idx < self.records.len()
+            && self.records[self.rec_idx].start <= self.out_pos + sym_len
+        {
+            let rec = &self.records[self.rec_idx];
+            let delta = rec.start.saturating_sub(self.out_pos);
+            debug_assert!(rec.start >= self.out_pos);
+            self.push_raw(Sym::Filter {
                 block_start: delta.min(u32::MAX as u64) as u32,
                 length: rec.length as u32,
                 kind: rec.kind,
                 channels: rec.channels,
             });
-            rec_idx += 1;
+            self.rec_idx += 1;
         }
-        out.push(sym);
-        out_pos += sym_len;
+        self.push_raw(sym);
+        self.out_pos += sym_len;
     }
-    while rec_idx < records.len() {
-        let rec = &records[rec_idx];
-        let delta = rec.start.saturating_sub(out_pos);
-        out.push(Sym::Filter {
-            block_start: delta.min(u32::MAX as u64) as u32,
-            length: rec.length as u32,
-            kind: rec.kind,
-            channels: rec.channels,
-        });
-        rec_idx += 1;
+
+    fn finish(mut self) -> Vec<u8> {
+        while self.rec_idx < self.records.len() {
+            let rec = &self.records[self.rec_idx];
+            let delta = rec.start.saturating_sub(self.out_pos);
+            self.push_raw(Sym::Filter {
+                block_start: delta.min(u32::MAX as u64) as u32,
+                length: rec.length as u32,
+                kind: rec.kind,
+                channels: rec.channels,
+            });
+            self.rec_idx += 1;
+        }
+        if self.block.is_empty() && self.out.is_empty() {
+            let mut bw = BitWriter::new();
+            encode_block(&mut bw, &[]);
+            let (data, used) = bw.finish();
+            self.out.extend_from_slice(&build_block(data, used, true, true));
+        } else {
+            self.flush(true);
+        }
+        self.out
     }
-    out
 }
 
 fn build_block(data: Vec<u8>, used: u32, new_tables: bool, last: bool) -> Vec<u8> {
@@ -591,39 +787,6 @@ fn build_block(data: Vec<u8>, used: u32, new_tables: bool, last: bool) -> Vec<u8
     out.push(checksum);
     out.extend_from_slice(&size_le[..size_bytes]);
     out.extend_from_slice(&data);
-    out
-}
-
-fn encode_symbols(symbols: &[Sym]) -> Vec<u8> {
-    let mut out = Vec::new();
-    if symbols.is_empty() {
-        let mut bw = BitWriter::new();
-        encode_block(&mut bw, &[]);
-        let (data, used) = bw.finish();
-        out.extend_from_slice(&build_block(data, used, true, true));
-        return out;
-    }
-    let mut idx = 0usize;
-    while idx < symbols.len() {
-        let start = idx;
-        let mut est_bits = 0usize;
-        while idx < symbols.len() {
-            let cost = estimated_symbol_bits(symbols[idx]);
-            if idx > start && est_bits.saturating_add(cost) > BLOCK_BITS_LIMIT {
-                break;
-            }
-            est_bits = est_bits.saturating_add(cost);
-            idx += 1;
-            if est_bits >= BLOCK_BITS_LIMIT {
-                break;
-            }
-        }
-        let last = idx >= symbols.len();
-        let mut bw = BitWriter::new();
-        encode_block(&mut bw, &symbols[start..idx]);
-        let (data, used) = bw.finish();
-        out.extend_from_slice(&build_block(data, used, true, last));
-    }
     out
 }
 
@@ -693,28 +856,68 @@ struct LazyToken {
     score: i64,
 }
 
-fn hash4(bytes: &[u8]) -> usize {
-    let v = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+#[inline]
+fn hash4_u32(v: u32) -> usize {
     (v.wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)) as usize
+}
+
+#[inline(always)]
+fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
+    let max_len = a.len().min(b.len());
+    let mut l = 0usize;
+    while l + 16 <= max_len {
+        let av = u128::from_le_bytes(a[l..l + 16].try_into().unwrap());
+        let bv = u128::from_le_bytes(b[l..l + 16].try_into().unwrap());
+        if av != bv {
+            let diff = av ^ bv;
+            return l + (diff.trailing_zeros() / 8) as usize;
+        }
+        l += 16;
+    }
+    while l + 8 <= max_len {
+        let av = u64::from_le_bytes(a[l..l + 8].try_into().unwrap());
+        let bv = u64::from_le_bytes(b[l..l + 8].try_into().unwrap());
+        if av != bv {
+            let diff = av ^ bv;
+            return l + (diff.trailing_zeros() / 8) as usize;
+        }
+        l += 8;
+    }
+    while l < max_len && a[l] == b[l] {
+        l += 1;
+    }
+    l
 }
 
 struct UndoState {
     history_len: usize,
-    prev_len: usize,
     rep: [u32; 4],
     last_len: u32,
     generation: u32,
-    touched_buckets: Vec<usize>,
+    touched_heads: Vec<(u32, u32, u32)>,
+    prev_slots: Vec<(u32, u32)>,
 }
 
 /// Stateful LZ encoder. Keeps history/hash/repeated distances across solid files.
 pub struct LzEncoder {
+    /// Ring buffer of committed history bytes (absolute position & mask).
     history: Vec<u8>,
     head: Vec<u32>,
+    head_keys: Vec<u32>,
+    table_gen: Vec<u32>,
+    current_gen: u32,
+    /// Ring buffer of previous positions in hash chains (absolute position & mask).
     prev: Vec<u32>,
+    use_key_table: bool,
     rep: [u32; 4],
     last_len: u32,
     dict_size: usize,
+    ring_size: usize,
+    mask: usize,
+    /// Total committed history length since the last reset (absolute positions).
+    history_len: usize,
+    /// Pending history tail when encoding under `undo` (committed only on success).
+    pending_history: Option<(usize, Vec<u8>)>,
     effort: Effort,
     undo: Option<UndoState>,
     undo_generation: u32,
@@ -743,18 +946,42 @@ impl LzEncoder {
     /// method (`0..=5`), selecting search depth, parser (lazy vs optimal) and
     /// filter effort accordingly.
     pub fn with_dictionary_and_method(dict_size: u32, method: u8) -> Self {
+        Self::build(dict_size, method, false)
+    }
+
+    /// Encoder using a direct 2-way exact-key hash table instead of the hash
+    /// chain bucket table (for non-solid compression; no undo state needed).
+    pub(crate) fn with_dictionary_method_and_key_table(dict_size: u32, method: u8) -> Self {
+        Self::build(dict_size, method, true)
+    }
+
+    fn build(dict_size: u32, method: u8, use_key_table: bool) -> Self {
         let dict_size = dict_size.clamp(MIN_DICT_SIZE, MAX_DICT_SIZE);
+        let ring_size = (dict_size as usize).next_power_of_two();
+        let (head_len, head_keys) = if use_key_table {
+            (KEY_TABLE_SLOTS, vec![0u32; KEY_TABLE_SLOTS])
+        } else {
+            (HASH_SIZE, Vec::new())
+        };
         Self {
             history: Vec::new(),
-            head: vec![u32::MAX; HASH_SIZE],
+            head: vec![0u32; head_len],
+            head_keys,
+            table_gen: vec![0u32; head_len],
+            current_gen: 1,
             prev: Vec::new(),
+            use_key_table,
             rep: [0; 4],
             last_len: 0,
             dict_size: dict_size as usize,
+            ring_size,
+            mask: ring_size - 1,
+            history_len: 0,
+            pending_history: None,
             effort: Effort::from_method(method),
             undo: None,
             undo_generation: 0,
-            undo_seen: vec![0; HASH_SIZE],
+            undo_seen: Vec::new(),
         }
     }
 
@@ -763,102 +990,266 @@ impl LzEncoder {
     }
 
     pub fn reset(&mut self) {
-        self.history.clear();
-        self.head.fill(u32::MAX);
-        self.prev.clear();
+        self.history_len = 0;
+        self.current_gen = self.current_gen.wrapping_add(1);
+        if self.current_gen == 0 {
+            self.table_gen.fill(0);
+            self.current_gen = 1;
+        }
         self.rep = [0; 4];
         self.last_len = 0;
+        self.pending_history = None;
         self.undo = None;
     }
 
     pub(crate) fn begin_undo(&mut self) {
+        if self.undo_seen.len() != HASH_SIZE {
+            self.undo_seen.resize(HASH_SIZE, 0);
+        }
         self.undo_generation = self.undo_generation.wrapping_add(1);
         if self.undo_generation == 0 {
             self.undo_seen.fill(0);
             self.undo_generation = 1;
         }
+        self.pending_history = None;
         self.undo = Some(UndoState {
-            history_len: self.history.len(),
-            prev_len: self.prev.len(),
+            history_len: self.history_len,
             rep: self.rep,
             last_len: self.last_len,
             generation: self.undo_generation,
-            touched_buckets: Vec::new(),
+            touched_heads: Vec::new(),
+            prev_slots: Vec::new(),
         });
     }
 
     pub(crate) fn commit_undo(&mut self) {
-        self.undo = None;
+        let Some(undo) = self.undo.take() else {
+            return;
+        };
+        if let Some((start, bytes)) = self.pending_history.take() {
+            self.write_history_tail(start, &bytes);
+            self.history_len = start + bytes.len();
+        } else {
+            self.history_len = undo.history_len;
+        }
     }
 
     pub(crate) fn rollback_undo(&mut self) {
         let Some(undo) = self.undo.take() else {
             return;
         };
-        let base = undo.history_len;
-        for bucket in undo.touched_buckets {
-            let mut cur = self.head[bucket];
-            while cur != u32::MAX && cur as usize >= base {
-                let node = cur as usize;
-                cur = if node < self.prev.len() {
-                    self.prev[node]
-                } else {
-                    u32::MAX
-                };
-            }
-            self.head[bucket] = cur;
+        self.pending_history = None;
+        for (bucket, old_head, old_gen) in undo.touched_heads {
+            self.head[bucket as usize] = old_head;
+            self.table_gen[bucket as usize] = old_gen;
         }
-        self.history.truncate(undo.history_len);
-        self.prev.truncate(undo.prev_len);
+        for (slot, old_prev) in undo.prev_slots {
+            self.prev[slot as usize] = old_prev;
+        }
+        self.history_len = undo.history_len;
         self.rep = undo.rep;
         self.last_len = undo.last_len;
     }
 
-    fn insert_pos(&mut self, pos: usize) {
-        if pos + 4 > self.history.len() || pos >= u32::MAX as usize {
+    /// Write `src` into the history ring starting at absolute position `start_abs`.
+    fn write_history_tail(&mut self, start_abs: usize, mut src: &[u8]) {
+        let mut abs = start_abs;
+        while !src.is_empty() {
+            let slot = abs & self.mask;
+            let chunk = src.len().min(self.ring_size - slot);
+            let end = slot + chunk;
+            if end > self.history.len() {
+                self.history.resize(end, 0);
+            }
+            self.history[slot..end].copy_from_slice(&src[..chunk]);
+            abs += chunk;
+            src = &src[chunk..];
+        }
+    }
+
+    /// Copy the tail of `data` (up to the ring capacity) into the history ring
+    /// and advance the committed absolute length.
+    fn commit_history(&mut self, base: usize, data: &[u8]) {
+        let start_off = data.len().saturating_sub(self.ring_size);
+        self.write_history_tail(base + start_off, &data[start_off..]);
+        self.history_len = base + data.len();
+    }
+
+    #[inline(always)]
+    fn prev_pos(&self, pos: usize) -> u32 {
+        let slot = pos & self.mask;
+        if slot < self.prev.len() {
+            self.prev[slot]
+        } else {
+            u32::MAX
+        }
+    }
+
+    #[inline(always)]
+    fn history_byte(&self, abs: usize, data: &[u8], base: usize) -> u8 {
+        if abs >= base {
+            data[abs - base]
+        } else {
+            self.history[abs & self.mask]
+        }
+    }
+
+    #[inline(always)]
+    fn history_key4(&self, abs: usize, data: &[u8], base: usize) -> u32 {
+        if abs >= base {
+            let off = abs - base;
+            return u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+        }
+        let slot = abs & self.mask;
+        if abs + 4 <= base && slot + 4 <= self.history.len() {
+            return u32::from_le_bytes(self.history[slot..slot + 4].try_into().unwrap());
+        }
+        let b0 = self.history_byte(abs, data, base);
+        let b1 = self.history_byte(abs + 1, data, base);
+        let b2 = self.history_byte(abs + 2, data, base);
+        let b3 = self.history_byte(abs + 3, data, base);
+        u32::from_le_bytes([b0, b1, b2, b3])
+    }
+
+    #[inline(always)]
+    fn key_slot_matches(&self, slot: usize, key: u32) -> bool {
+        self.table_gen[slot] == self.current_gen
+            && self.head[slot] != u32::MAX
+            && self.head_keys[slot] == key
+    }
+
+    #[inline(always)]
+    fn key_slot_occupied(&self, slot: usize) -> bool {
+        self.table_gen[slot] == self.current_gen && self.head[slot] != u32::MAX
+    }
+
+    #[inline(always)]
+    fn table_head(&self, key: u32) -> u32 {
+        let base = key_bucket(key);
+        if self.key_slot_matches(base, key) {
+            self.head[base]
+        } else if self.key_slot_matches(base + 1, key) {
+            self.head[base + 1]
+        } else {
+            u32::MAX
+        }
+    }
+
+    fn insert_pos(&mut self, pos: usize, data: &[u8], base: usize) {
+        if pos < base {
             return;
         }
-        let h = hash4(&self.history[pos..pos + 4]);
-        let old_head = self.head[h];
+        let off = pos - base;
+        if off + 4 > data.len() || pos >= u32::MAX as usize {
+            return;
+        }
+        let key = u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+        if self.use_key_table {
+            let base_slot = key_bucket(key);
+            let slot = if self.key_slot_matches(base_slot, key) {
+                base_slot
+            } else if self.key_slot_matches(base_slot + 1, key) {
+                base_slot + 1
+            } else if !self.key_slot_occupied(base_slot) {
+                base_slot
+            } else if !self.key_slot_occupied(base_slot + 1) {
+                base_slot + 1
+            } else if self.head[base_slot] <= self.head[base_slot + 1] {
+                base_slot
+            } else {
+                base_slot + 1
+            };
+            let old_head = if self.key_slot_matches(slot, key) {
+                self.head[slot]
+            } else {
+                u32::MAX
+            };
+            let pslot = pos & self.mask;
+            if pslot >= self.prev.len() {
+                self.prev.resize(pslot + 1, u32::MAX);
+            }
+            self.prev[pslot] = old_head;
+            self.table_gen[slot] = self.current_gen;
+            self.head[slot] = pos as u32;
+            self.head_keys[slot] = key;
+            return;
+        }
+        let h = hash4_u32(key);
+        let old_gen = self.table_gen[h];
+        let old_head = if old_gen == self.current_gen {
+            self.head[h]
+        } else {
+            u32::MAX
+        };
         if let Some(generation) = self.undo.as_ref().map(|u| u.generation) {
             if self.undo_seen[h] != generation {
                 self.undo_seen[h] = generation;
                 if let Some(undo) = self.undo.as_mut() {
-                    undo.touched_buckets.push(h);
+                    undo.touched_heads.push((h as u32, old_head, old_gen));
                 }
             }
         }
-        self.prev[pos] = old_head;
+        let slot = pos & self.mask;
+        if slot >= self.prev.len() {
+            self.prev.resize(slot + 1, u32::MAX);
+        }
+        if let Some(undo) = self.undo.as_mut() {
+            if let Some(old_pos) = pos.checked_sub(self.ring_size) {
+                if old_pos < undo.history_len {
+                    undo.prev_slots.push((slot as u32, self.prev[slot]));
+                }
+            }
+        }
+        self.prev[slot] = old_head;
+        self.table_gen[h] = self.current_gen;
         self.head[h] = pos as u32;
     }
 
+    #[inline]
     fn match_len_from(
         &self,
         p: usize,
         data: &[u8],
         cur: usize,
+        base: usize,
         start: usize,
         max_len: usize,
     ) -> usize {
         if start >= max_len {
             return max_len;
         }
-        let a = &self.history[p..p + max_len];
         let b = &data[cur..cur + max_len];
+        if p >= base {
+            let off = p - base;
+            return start + common_prefix_len(&data[off + start..off + max_len], &b[start..]);
+        }
+        let slot = p & self.mask;
+        if p + max_len <= base && slot + max_len <= self.history.len() {
+            return start
+                + common_prefix_len(&self.history[slot + start..slot + max_len], &b[start..]);
+        }
         let mut l = start;
-        while l + 8 <= max_len {
-            let av = u64::from_le_bytes(a[l..l + 8].try_into().unwrap());
-            let bv = u64::from_le_bytes(b[l..l + 8].try_into().unwrap());
-            if av != bv {
-                let diff = av ^ bv;
-                return l + (diff.trailing_zeros() / 8) as usize;
+        while l < max_len {
+            let abs = p + l;
+            let rem = max_len - l;
+            let (a, seg_len) = if abs >= base {
+                let off = abs - base;
+                (&data[off..off + rem], rem)
+            } else {
+                let slot = abs & self.mask;
+                let mut seg = rem.min(self.ring_size - slot);
+                if abs + seg > base {
+                    seg = base - abs;
+                }
+                (&self.history[slot..slot + seg], seg)
+            };
+            let eq = common_prefix_len(a, &b[l..l + seg_len]);
+            l += eq;
+            if eq < seg_len {
+                return l;
             }
-            l += 8;
         }
-        while l < max_len && a[l] == b[l] {
-            l += 1;
-        }
-        l
+        max_len
     }
 
     fn best_lazy_token(
@@ -866,6 +1257,7 @@ impl LzEncoder {
         data: &[u8],
         i: usize,
         global_cur: usize,
+        base: usize,
         reps: [u32; 4],
         effort: Effort,
     ) -> Option<LazyToken> {
@@ -879,7 +1271,12 @@ impl LzEncoder {
                     continue;
                 }
                 let p = global_cur - dist as usize;
-                let l = self.match_len_from(p, data, i, 0, max_len);
+                if self.history_byte(p, data, base) != data[i]
+                    || self.history_byte(p + 1, data, base) != data[i + 1]
+                {
+                    continue;
+                }
+                let l = self.match_len_from(p, data, i, base, 2, max_len);
                 if l < 2 {
                     continue;
                 }
@@ -903,36 +1300,41 @@ impl LzEncoder {
         }
 
         if max_len >= 4 && i + 4 <= data.len() {
-            let h = hash4(&data[i..i + 4]);
-            let mut p = self.head[h];
+            let key = u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
+            let mut p = if self.use_key_table {
+                self.table_head(key)
+            } else {
+                let h = hash4_u32(key);
+                if self.table_gen[h] == self.current_gen {
+                    self.head[h]
+                } else {
+                    u32::MAX
+                }
+            };
             let mut checked = 0usize;
             let mut best_len = 0usize;
             let max_chain = effort.hash_depth.min(HASH_KEEP);
             while p != u32::MAX && checked < max_chain {
                 let pp = p as usize;
-                if pp >= global_cur {
-                    p = self.prev[pp];
-                    continue;
-                }
                 let dist = global_cur - pp;
                 if dist > self.dict_size {
                     break;
                 }
                 checked += 1;
-                if self.history[pp..pp + 4] != data[i..i + 4] {
-                    p = self.prev[pp];
+                if !self.use_key_table && self.history_key4(pp, data, base) != key {
+                    p = self.prev_pos(pp);
                     continue;
                 }
                 if best_len >= 4 {
                     if best_len >= max_len {
                         break;
                     }
-                    if self.history[pp + best_len] != data[i + best_len] {
-                        p = self.prev[pp];
+                    if self.history_byte(pp + best_len, data, base) != data[i + best_len] {
+                        p = self.prev_pos(pp);
                         continue;
                     }
                 }
-                let l = self.match_len_from(pp, data, i, 4, max_len);
+                let l = self.match_len_from(pp, data, i, base, 4, max_len);
                 if l > best_len {
                     best_len = l;
                     let dist32 = dist as u32;
@@ -954,7 +1356,7 @@ impl LzEncoder {
                         break;
                     }
                 }
-                p = self.prev[pp];
+                p = self.prev_pos(pp);
             }
         }
         best
@@ -964,16 +1366,16 @@ impl LzEncoder {
         &mut self,
         data: &[u8],
         base: usize,
+        sink: &mut SymbolSink<'_>,
         progress: Option<&dyn Fn(u64)>,
-    ) -> Vec<Sym> {
+    ) {
         let len = data.len();
-        let mut symbols = Vec::new();
         let mut cur = 0usize;
         let mut inserted = 0usize;
         let mut last_progress = 0usize;
         while cur < len {
             while inserted < cur {
-                self.insert_pos(base + inserted);
+                self.insert_pos(base + inserted, data, base);
                 inserted += 1;
             }
             if let Some(cb) = progress {
@@ -983,15 +1385,16 @@ impl LzEncoder {
                 }
             }
             let reps = self.rep;
-            let mut token = self.best_lazy_token(data, cur, base + cur, reps, self.effort);
+            let mut token =
+                self.best_lazy_token(data, cur, base + cur, base, reps, self.effort);
             if let Some(b) = token {
                 if b.len < self.effort.lazy_threshold && cur + 1 < len {
                     while inserted < cur + 1 {
-                        self.insert_pos(base + inserted);
+                        self.insert_pos(base + inserted, data, base);
                         inserted += 1;
                     }
                     if let Some(next) =
-                        self.best_lazy_token(data, cur + 1, base + cur + 1, reps, self.effort)
+                        self.best_lazy_token(data, cur + 1, base + cur + 1, base, reps, self.effort)
                     {
                         if next.len > b.len && next.score > b.score + 2 {
                             token = None;
@@ -1008,7 +1411,7 @@ impl LzEncoder {
                     }
                     self.rep[0] = dist;
                     self.last_len = t.len as u32;
-                    symbols.push(Sym::MatchRep {
+                    sink.emit(Sym::MatchRep {
                         k: t.k,
                         len: t.len as u32,
                     });
@@ -1020,20 +1423,20 @@ impl LzEncoder {
                     self.rep[1] = self.rep[0];
                     self.rep[0] = t.dist;
                     self.last_len = t.len as u32;
-                    symbols.push(Sym::MatchNew {
+                    sink.emit(Sym::MatchNew {
                         len: t.len as u32,
                         dist: t.dist,
                     });
                     cur += t.len;
                 }
                 _ => {
-                    symbols.push(Sym::Lit(data[cur]));
+                    sink.emit(Sym::Lit(data[cur]));
                     cur += 1;
                 }
             }
         }
         while inserted < len {
-            self.insert_pos(base + inserted);
+            self.insert_pos(base + inserted, data, base);
             inserted += 1;
         }
         if let Some(cb) = progress {
@@ -1043,23 +1446,23 @@ impl LzEncoder {
         }
         self.last_len = 0;
         let _ = self.last_len;
-        symbols
     }
 
     fn parse_optimal(
         &mut self,
         data: &[u8],
         base: usize,
+        sink: &mut SymbolSink<'_>,
         progress: Option<&dyn Fn(u64)>,
-    ) -> Vec<Sym> {
+    ) {
         let len = data.len();
-        let mut choices = vec![Choice::literal(0); len + 1];
+        let mut choices = PackedChoices::new(len, self.dict_size);
         let mut cost_ring = vec![u64::MAX / 4; PARSE_WINDOW];
         let mut reps_ring = vec![[0u32; 4]; PARSE_WINDOW];
         let mut choice_ring = vec![Choice::literal(0); PARSE_WINDOW];
         cost_ring[0] = 0;
         reps_ring[0] = self.rep;
-        let mut lens: Vec<usize> = Vec::with_capacity(32);
+        let mut lens = [0usize; 8];
         let max_chain = self.effort.hash_depth.min(HASH_KEEP);
         let mut last_progress = 0usize;
 
@@ -1070,7 +1473,7 @@ impl LzEncoder {
             let cur_choice = choice_ring[slot];
             cost_ring[slot] = u64::MAX / 4;
             if i > 0 {
-                choices[i] = cur_choice;
+                choices.push(cur_choice);
             }
             if let Some(cb) = progress {
                 if i >= last_progress.saturating_add(65_536) {
@@ -1079,15 +1482,13 @@ impl LzEncoder {
                 }
             }
 
-            relax_state(
-                &mut cost_ring,
-                &mut reps_ring,
-                &mut choice_ring,
-                i + 1,
-                cur_cost.saturating_add(COST_LITERAL),
-                cur_reps,
-                Choice::literal(data[i]),
-            );
+            let lit_cost = cur_cost.saturating_add(COST_LITERAL);
+            let lit_idx = (i + 1) & PARSE_MASK;
+            if lit_cost < cost_ring[lit_idx] {
+                cost_ring[lit_idx] = lit_cost;
+                reps_ring[lit_idx] = cur_reps;
+                choice_ring[lit_idx] = Choice::literal(data[i]);
+            }
 
             let global_cur = base + i;
             let max_len = (len - i).min(MAX_MATCH);
@@ -1099,7 +1500,12 @@ impl LzEncoder {
                         continue;
                     }
                     let p = global_cur - dist as usize;
-                    let l = self.match_len_from(p, data, i, 0, max_len);
+                    if self.history_byte(p, data, base) != data[i]
+                        || self.history_byte(p + 1, data, base) != data[i + 1]
+                    {
+                        continue;
+                    }
+                    let l = self.match_len_from(p, data, i, base, 2, max_len);
                     if l < 2 {
                         continue;
                     }
@@ -1108,31 +1514,38 @@ impl LzEncoder {
                         next_reps[j] = next_reps[j - 1];
                     }
                     next_reps[0] = dist;
-                    lens.clear();
-                    push_candidate_lengths(&mut lens, 2, l);
-                    for &match_len in &lens {
-                        let choice = Choice {
-                            kind: 1,
-                            k: k as u8,
-                            len: match_len as u16,
-                            dist,
-                        };
-                        relax_state(
-                            &mut cost_ring,
-                            &mut reps_ring,
-                            &mut choice_ring,
-                            i + match_len,
-                            cur_cost.saturating_add(match_rep_cost(match_len as u32)),
-                            next_reps,
-                            choice,
+                    let count = candidate_lengths(2, l, &mut lens);
+                    for &match_len in &lens[..count] {
+                        let cost = cur_cost.saturating_add(
+                            COST_NC + length_extra_bits(match_len as u32) + COST_RC,
                         );
+                        let idx = (i + match_len) & PARSE_MASK;
+                        if cost < cost_ring[idx] {
+                            cost_ring[idx] = cost;
+                            reps_ring[idx] = next_reps;
+                            choice_ring[idx] = Choice {
+                                kind: 1,
+                                k: k as u8,
+                                len: match_len as u16,
+                                dist,
+                            };
+                        }
                     }
                 }
             }
 
             if max_len >= 4 && i + 4 <= len {
-                let h = hash4(&data[i..i + 4]);
-                let mut p = self.head[h];
+                let key = u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
+                let mut p = if self.use_key_table {
+                    self.table_head(key)
+                } else {
+                    let h = hash4_u32(key);
+                    if self.table_gen[h] == self.current_gen {
+                        self.head[h]
+                    } else {
+                        u32::MAX
+                    }
+                };
                 let mut checked = 0usize;
                 let mut covered = 0usize;
                 while p != u32::MAX && checked < max_chain {
@@ -1140,53 +1553,48 @@ impl LzEncoder {
                         break;
                     }
                     let pp = p as usize;
-                    if pp >= global_cur {
-                        p = self.prev[pp];
-                        continue;
-                    }
                     let dist = global_cur - pp;
                     if dist > self.dict_size {
                         break;
                     }
                     checked += 1;
-                    if self.history[pp..pp + 4] != data[i..i + 4] {
-                        p = self.prev[pp];
+                    if !self.use_key_table && self.history_key4(pp, data, base) != key {
+                        p = self.prev_pos(pp);
                         continue;
                     }
                     let can_beat = if covered >= 4 {
-                        self.history[pp + covered] == data[i + covered]
+                        self.history_byte(pp + covered, data, base) == data[i + covered]
                     } else {
                         true
                     };
                     if can_beat {
-                        let l = self.match_len_from(pp, data, i, 4, max_len);
+                        let l = self.match_len_from(pp, data, i, base, 4, max_len);
                         if l > covered {
                             let dist32 = dist as u32;
                             let min_len = 2 + distance_adjust(dist32) as usize;
                             let lo = (covered + 1).max(min_len);
                             if lo <= l {
                                 let next_reps = [dist32, cur_reps[0], cur_reps[1], cur_reps[2]];
-                                lens.clear();
-                                push_candidate_lengths(&mut lens, lo, l);
-                                for &match_len in &lens {
-                                    let choice = Choice {
-                                        kind: 2,
-                                        k: 0,
-                                        len: match_len as u16,
-                                        dist: dist32,
-                                    };
-                                    relax_state(
-                                        &mut cost_ring,
-                                        &mut reps_ring,
-                                        &mut choice_ring,
-                                        i + match_len,
-                                        cur_cost.saturating_add(match_new_cost(
-                                            match_len as u32,
-                                            dist32,
-                                        )),
-                                        next_reps,
-                                        choice,
+                                let adjust = distance_adjust(dist32) as usize;
+                                let dist_cost = DIST_COST_BY_BITS[distance_bits(dist32) as usize];
+                                let count = candidate_lengths(lo, l, &mut lens);
+                                for &match_len in &lens[..count] {
+                                    let length_bits =
+                                        LEN_SLOT_TABLE[match_len - adjust].extra_bits as u64;
+                                    let cost = cur_cost.saturating_add(
+                                        COST_NC + length_bits + COST_DC + dist_cost,
                                     );
+                                    let idx = (i + match_len) & PARSE_MASK;
+                                    if cost < cost_ring[idx] {
+                                        cost_ring[idx] = cost;
+                                        reps_ring[idx] = next_reps;
+                                        choice_ring[idx] = Choice {
+                                            kind: 2,
+                                            k: 0,
+                                            len: match_len as u16,
+                                            dist: dist32,
+                                        };
+                                    }
                                 }
                             }
                             covered = l;
@@ -1200,15 +1608,15 @@ impl LzEncoder {
                     {
                         break;
                     }
-                    p = self.prev[pp];
+                    p = self.prev_pos(pp);
                 }
             }
 
-            self.insert_pos(global_cur);
+            self.insert_pos(global_cur, data, base);
         }
 
         let final_slot = len & PARSE_MASK;
-        choices[len] = choice_ring[final_slot];
+        choices.push(choice_ring[final_slot]);
         self.rep = reps_ring[final_slot];
         if let Some(cb) = progress {
             if last_progress != len {
@@ -1216,40 +1624,42 @@ impl LzEncoder {
             }
         }
 
-        let mut symbols_rev: Vec<Sym> = Vec::new();
+        let mut path_bits = vec![0u8; (len + 8) / 8];
         let mut pos = len;
         while pos > 0 {
-            let choice = choices[pos];
+            let choice = choices.get(pos - 1);
+            path_bits[pos >> 3] |= 1u8 << (pos & 7);
             match choice.kind {
-                0 => {
-                    symbols_rev.push(Sym::Lit(choice.k));
-                    pos -= 1;
-                }
-                1 => {
+                0 => pos -= 1,
+                1 | 2 => {
                     let match_len = choice.len as usize;
                     debug_assert!(match_len >= 2 && match_len <= pos);
-                    symbols_rev.push(Sym::MatchRep {
-                        k: choice.k,
-                        len: choice.len as u32,
-                    });
-                    pos -= match_len;
-                }
-                2 => {
-                    let match_len = choice.len as usize;
-                    debug_assert!(match_len >= 2 && match_len <= pos);
-                    symbols_rev.push(Sym::MatchNew {
-                        len: choice.len as u32,
-                        dist: choice.dist,
-                    });
                     pos -= match_len;
                 }
                 _ => unreachable!("invalid parser choice"),
             }
         }
-        symbols_rev.reverse();
+        for pos in 1..=len {
+            if path_bits[pos >> 3] & (1u8 << (pos & 7)) == 0 {
+                continue;
+            }
+            let choice = choices.get(pos - 1);
+            let sym = match choice.kind {
+                0 => Sym::Lit(choice.k),
+                1 => Sym::MatchRep {
+                    k: choice.k,
+                    len: choice.len as u32,
+                },
+                2 => Sym::MatchNew {
+                    len: choice.len as u32,
+                    dist: choice.dist,
+                },
+                _ => unreachable!("invalid parser choice"),
+            };
+            sink.emit(sym);
+        }
         self.last_len = 0;
         let _ = self.last_len;
-        symbols_rev
     }
 
     /// Encode one file. `solid == false` resets the shared state first.
@@ -1281,17 +1691,22 @@ impl LzEncoder {
         }
         let (transformed, records) =
             apply_encoder_filters_for_method(data, filter_opts, self.effort.method)?;
-        let data = transformed.as_slice();
-        let base = self.history.len();
-        self.history.extend_from_slice(data);
-        self.prev.resize(self.history.len(), u32::MAX);
-        let symbols = if self.effort.lazy {
-            self.parse_lazy(data, base, progress)
+        let data: &[u8] = transformed.as_ref();
+        let base = self.history_len;
+        let mut sink = SymbolSink::new(&records);
+        if self.effort.lazy {
+            self.parse_lazy(data, base, &mut sink, progress);
         } else {
-            self.parse_optimal(data, base, progress)
-        };
-        let symbols = inject_filter_records(symbols, &records);
-        Ok(encode_symbols(&symbols))
+            self.parse_optimal(data, base, &mut sink, progress);
+        }
+        let encoded = sink.finish();
+        if self.undo.is_some() {
+            let start_off = data.len().saturating_sub(self.ring_size);
+            self.pending_history = Some((base + start_off, data[start_off..].to_vec()));
+        } else {
+            self.commit_history(base, data);
+        }
+        Ok(encoded)
     }
 }
 
@@ -1557,5 +1972,138 @@ mod tests {
         assert_eq!(o1, a);
         assert_eq!(o2, b);
         assert!(p2.len() < p1.len());
+    }
+
+    #[test]
+    fn precomputed_length_and_distance_slots_match_reference() {
+        fn ref_length_slot(len: u32) -> (u32, u32, u32) {
+            if len <= 9 {
+                return (len - 2, 0, 0);
+            }
+            for k in 1..=9u32 {
+                for j in 0..4u32 {
+                    let base = 2 + ((4 + j) << k);
+                    let range = 1u32 << k;
+                    if len >= base && len < base + range {
+                        return (4 * k + 4 + j, k, len - base);
+                    }
+                }
+            }
+            unreachable!()
+        }
+        fn ref_distance_slot(dist: u32) -> (u32, u32, u32, u32) {
+            if dist <= 4 {
+                return (dist - 1, 0, 0, 0);
+            }
+            for d in 4..64u32 {
+                let bits = d / 2 - 1;
+                let base = 1 + ((2 | (d & 1)) << bits);
+                let range = 1u32 << bits;
+                let end = base as u64 + range as u64;
+                if dist >= base && (dist as u64) < end {
+                    let extra = dist - base;
+                    if bits <= 3 {
+                        return (d, bits, extra, 0);
+                    } else {
+                        return (d, bits, extra >> 4, extra & 15);
+                    }
+                }
+            }
+            unreachable!()
+        }
+        for len in 2..=MAX_MATCH as u32 {
+            assert_eq!(length_slot(len), ref_length_slot(len), "len={len}");
+        }
+        for dist in 1..=200_000u32 {
+            assert_eq!(distance_slot(dist), ref_distance_slot(dist), "dist={dist}");
+        }
+        let mut x = 0x1234_5678u32;
+        for _ in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            let dist = x.max(1);
+            assert_eq!(distance_slot(dist), ref_distance_slot(dist), "dist={dist}");
+        }
+        for &dist in &[262_144u32, 262_145, 1 << 20, (1 << 30) - 1, 1 << 30, 2_147_483_648, u32::MAX] {
+            assert_eq!(distance_slot(dist), ref_distance_slot(dist), "dist={dist}");
+        }
+    }
+
+    #[test]
+    fn ring_buffer_wraps_and_undo_restores_large_solid_state() {
+        let dict = MIN_DICT_SIZE;
+        let make_text = |seed: u32, len: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(len);
+            let mut x = seed;
+            while out.len() < len {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                let line = format!(
+                    "record {}: shared solid dictionary text {} {}\n",
+                    out.len(),
+                    (x >> 16) % 97,
+                    (x >> 8) % 251
+                );
+                out.extend_from_slice(line.as_bytes());
+            }
+            out.truncate(len);
+            out
+        };
+        let a = make_text(1, dict as usize * 2 + 12_345);
+        let b = make_text(2, dict as usize + 7_777);
+        let mut random = Vec::with_capacity(dict as usize + 11_111);
+        let mut x = 0x1234_5678u32;
+        for _ in 0..(dict as usize + 11_111) {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            random.push((x >> 24) as u8);
+        }
+
+        // Référence : a puis b en continu.
+        let mut ref_enc = LzEncoder::with_dictionary_and_method(dict, 3);
+        let pa = ref_enc.encode(&a, false);
+        let pb_ref = ref_enc.encode(&b, true);
+        assert!(ref_enc.history.len() <= ref_enc.ring_size);
+        assert!(ref_enc.prev.len() <= ref_enc.ring_size);
+        assert_eq!(ref_enc.history_len, a.len() + b.len());
+
+        // Même chaîne, avec un fichier incompressible annulé au milieu.
+        let mut enc = LzEncoder::with_dictionary_and_method(dict, 3);
+        let pa2 = enc.encode(&a, false);
+        assert_eq!(pa, pa2);
+        enc.begin_undo();
+        let _ = enc.encode(&random, true);
+        enc.rollback_undo();
+        assert_eq!(enc.history_len, a.len());
+        assert!(enc.history.len() <= enc.ring_size);
+        assert!(enc.prev.len() <= enc.ring_size);
+        enc.begin_undo();
+        let pb_after = enc.encode(&b, true);
+        enc.commit_undo();
+        assert_eq!(enc.history_len, a.len() + b.len());
+        assert_eq!(pb_ref, pb_after);
+
+        let mut dec = Rar5Unpacker::new();
+        let oa = dec
+            .decode_file(
+                &pa,
+                Some(a.len() as u64),
+                false,
+                AlgorithmVersion::Unpack50,
+                dict as u64,
+            )
+            .unwrap();
+        let ob = dec
+            .decode_file(
+                &pb_after,
+                Some(b.len() as u64),
+                true,
+                AlgorithmVersion::Unpack50,
+                dict as u64,
+            )
+            .unwrap();
+        assert_eq!(oa, a);
+        assert_eq!(ob, b);
     }
 }

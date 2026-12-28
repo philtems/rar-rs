@@ -22,10 +22,12 @@ impl<'a> BitReader<'a> {
         Self::new(data, data.len().saturating_mul(8))
     }
 
+    #[inline(always)]
     pub fn bit_pos(&self) -> usize {
         self.bit_pos
     }
 
+    #[inline(always)]
     pub fn remaining_bits(&self) -> usize {
         self.limit_bits.saturating_sub(self.bit_pos)
     }
@@ -41,7 +43,56 @@ impl<'a> BitReader<'a> {
         }
     }
 
+    #[inline(always)]
+    fn load_word_be(&self, byte_idx: usize) -> u64 {
+        if byte_idx + 8 <= self.data.len() {
+            let bytes: [u8; 8] = self.data[byte_idx..byte_idx + 8]
+                .try_into()
+                .expect("8-byte slice");
+            u64::from_be_bytes(bytes)
+        } else {
+            let mut word = 0u64;
+            let mut i = 0usize;
+            while i < 8 {
+                let b = if byte_idx + i < self.data.len() {
+                    self.data[byte_idx + i]
+                } else {
+                    0
+                };
+                word = (word << 8) | b as u64;
+                i += 1;
+            }
+            word
+        }
+    }
+
+    /// Peek the next `n` bits (0..=32) without consuming them. Missing bits
+    /// beyond the end of the buffer are padded with zeroes.
+    #[inline(always)]
+    pub fn peek_bits(&self, n: u32) -> u64 {
+        debug_assert!(n <= 32);
+        if n == 0 {
+            return 0;
+        }
+        let byte_idx = self.bit_pos >> 3;
+        if byte_idx >= self.data.len() {
+            return 0;
+        }
+        let shift = (self.bit_pos & 7) as u32;
+        let word = self.load_word_be(byte_idx);
+        (word << shift) >> (64 - n)
+    }
+
+    /// Advance the bit position by `n` bits without bounds checking.
+    /// Callers must ensure `n <= self.remaining_bits()`.
+    #[inline(always)]
+    pub fn consume_bits(&mut self, n: u32) {
+        debug_assert!(n as usize <= self.remaining_bits());
+        self.bit_pos += n as usize;
+    }
+
     /// Read `n` bits (0..=64), MSB first, as an unsigned integer.
+    #[inline]
     pub fn read_bits(&mut self, n: u32) -> Result<u64> {
         if n == 0 {
             return Ok(0);
@@ -52,6 +103,14 @@ impl<'a> BitReader<'a> {
         let n_usize = n as usize;
         if self.bit_pos + n_usize > self.limit_bits {
             return Err(RarError::Truncated("bitstream"));
+        }
+        if n <= 57 {
+            let byte_idx = self.bit_pos >> 3;
+            let shift = (self.bit_pos & 7) as u32;
+            let word = self.load_word_be(byte_idx);
+            let value = (word << shift) >> (64 - n);
+            self.bit_pos += n_usize;
+            return Ok(value);
         }
         let mut value: u64 = 0;
         let mut left = n_usize;

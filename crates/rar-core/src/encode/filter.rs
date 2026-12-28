@@ -5,6 +5,8 @@
 //! emits filter records; the decoder applies the forward transform after
 //! decompression.
 
+use std::borrow::Cow;
+
 use crate::codec::rar5::filter::{FilterKind, FilterRecord};
 use crate::error::{RarError, Result};
 
@@ -401,11 +403,11 @@ pub(crate) fn best_generic_delta(data: &[u8], forced_channels: Option<u8>) -> Op
 /// Returns the transformed bytes (the data to feed to the LZ encoder) and the
 /// list of filter records (absolute ranges in the original file) to emit in the
 /// compressed stream.
-pub(crate) fn apply_encoder_filters_for_method(
-    data: &[u8],
+pub(crate) fn apply_encoder_filters_for_method<'a>(
+    data: &'a [u8],
     opts: &EncoderFilterOptions,
     method: u8,
-) -> Result<(Vec<u8>, Vec<FilterRecord>)> {
+) -> Result<(Cow<'a, [u8]>, Vec<FilterRecord>)> {
     let mut effective = opts.clone();
     if effective.executable == FilterMode::Auto && method <= 1 {
         effective.executable = FilterMode::Disabled;
@@ -416,15 +418,26 @@ pub(crate) fn apply_encoder_filters_for_method(
     apply_encoder_filters(data, &effective)
 }
 
-pub(crate) fn apply_encoder_filters(
+fn transform_range(
     data: &[u8],
-    opts: &EncoderFilterOptions,
-) -> Result<(Vec<u8>, Vec<FilterRecord>)> {
-    opts.validate()?;
+    start: usize,
+    len: usize,
+    kind: FilterKind,
+    channels: u8,
+) -> (Vec<u8>, Vec<FilterRecord>) {
     let mut encoded = data.to_vec();
     let mut records = Vec::new();
+    push_chunked(&mut encoded, &mut records, start, len, kind, channels);
+    (encoded, records)
+}
+
+pub(crate) fn apply_encoder_filters<'a>(
+    data: &'a [u8],
+    opts: &EncoderFilterOptions,
+) -> Result<(Cow<'a, [u8]>, Vec<FilterRecord>)> {
+    opts.validate()?;
     if data.is_empty() {
-        return Ok((encoded, records));
+        return Ok((Cow::Borrowed(data), Vec::new()));
     }
 
     let delta_force = opts.delta == FilterMode::Force;
@@ -433,15 +446,9 @@ pub(crate) fn apply_encoder_filters(
         let channels = opts
             .delta_channels
             .unwrap_or_else(|| best_generic_delta(data, None).unwrap_or(4));
-        push_chunked(
-            &mut encoded,
-            &mut records,
-            0,
-            data.len(),
-            FilterKind::Delta,
-            channels,
-        );
-        return Ok((encoded, records));
+        let (encoded, records) =
+            transform_range(data, 0, data.len(), FilterKind::Delta, channels);
+        return Ok((Cow::Owned(encoded), records));
     }
 
     let mut exec_kind: Option<FilterKind> = None;
@@ -469,40 +476,29 @@ pub(crate) fn apply_encoder_filters(
         }
     }
     if let Some(kind) = exec_kind {
-        push_chunked(&mut encoded, &mut records, 0, data.len(), kind, 0);
-        return Ok((encoded, records));
+        let (encoded, records) = transform_range(data, 0, data.len(), kind, 0);
+        return Ok((Cow::Owned(encoded), records));
     }
 
     if opts.delta == FilterMode::Disabled {
-        return Ok((encoded, records));
+        return Ok((Cow::Borrowed(data), Vec::new()));
     }
 
     if let Some((start, len, channels)) = detect_delta_range(data) {
         let channels = opts.delta_channels.unwrap_or(channels);
-        push_chunked(
-            &mut encoded,
-            &mut records,
-            start,
-            len,
-            FilterKind::Delta,
-            channels,
-        );
-        return Ok((encoded, records));
+        let (encoded, records) =
+            transform_range(data, start, len, FilterKind::Delta, channels);
+        return Ok((Cow::Owned(encoded), records));
     }
 
     if opts.delta == FilterMode::Auto {
         if let Some(ch) = best_generic_delta(data, opts.delta_channels) {
-            push_chunked(
-                &mut encoded,
-                &mut records,
-                0,
-                data.len(),
-                FilterKind::Delta,
-                ch,
-            );
+            let (encoded, records) =
+                transform_range(data, 0, data.len(), FilterKind::Delta, ch);
+            return Ok((Cow::Owned(encoded), records));
         }
     }
-    Ok((encoded, records))
+    Ok((Cow::Borrowed(data), Vec::new()))
 }
 
 #[cfg(test)]
@@ -512,7 +508,7 @@ mod tests {
 
     fn roundtrip_with_options(data: &[u8], opts: &EncoderFilterOptions) {
         let (encoded, records) = apply_encoder_filters(data, opts).unwrap();
-        let mut out = encoded.clone();
+        let mut out = encoded.into_owned();
         for rec in &records {
             assert!(rec.length > 0);
             assert!(rec.length <= 0x40_0000);

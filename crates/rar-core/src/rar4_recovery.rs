@@ -37,7 +37,7 @@ struct Rr4Info {
 }
 
 fn find_rr4_info(data: &[u8]) -> Result<Rr4Info> {
-    if let Ok(ar) = Rar4Archive::open(Cursor::new(data.to_vec())) {
+    if let Ok(ar) = Rar4Archive::open(Cursor::new(data)) {
         for h in &ar.headers {
             match &h.payload {
                 Rar4Payload::OldRecovery {

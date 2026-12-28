@@ -977,6 +977,14 @@ fn password_switch(arg: &str) -> rar_core::Result<Option<String>> {
     }
 }
 
+fn read_archive_probe<P: AsRef<Path>>(path: P) -> std::io::Result<Vec<u8>> {
+    let mut file = File::open(path.as_ref())?;
+    let len = file.metadata()?.len().min(1024 * 1024) as usize;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
 fn detect_archive_kind(data: &[u8]) -> ArchiveKind {
     let off = rar_core::sfx_payload_offset(data).unwrap_or(0);
     rar_core::format::types::detect_signature(&data[off..])
@@ -1029,7 +1037,7 @@ fn cmd_extract(cmd: &str, args: &[String]) -> rar_core::Result<()> {
     } else {
         std::path::Path::new(positional.get(1).copied().unwrap_or("."))
     };
-    let probe = std::fs::read(archive_path)?;
+    let probe = read_archive_probe(archive_path)?;
     if probe.len() >= 8 && probe[..8] == rar_core::format::types::RAR5_REV_MAGIC[..] {
         return Err(RarError::UnsupportedFormat(".rev file is not an archive"));
     }
@@ -1120,6 +1128,24 @@ fn parse_size_suffix(s: &str) -> Option<u64> {
         return None;
     }
     digits.parse::<u64>().ok().map(|n| n.saturating_mul(mult))
+}
+
+fn apply_threads_switch(arg: &str, opts: &mut WriteOptions) -> bool {
+    if let Some(rest) = arg.strip_prefix("-mt") {
+        if rest.is_empty() {
+            opts.threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1);
+            return true;
+        }
+        if let Ok(n) = rest.parse::<usize>() {
+            if (1..=256).contains(&n) {
+                opts.threads = n;
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn apply_dictionary_switch(arg: &str, opts: &mut WriteOptions) -> bool {
@@ -1339,6 +1365,9 @@ fn cmd_add(args: &[String]) -> rar_core::Result<()> {
                     sfx_module = Some(Some(rest.to_string()));
                     continue;
                 }
+            }
+            if apply_threads_switch(a, &mut opts) {
+                continue;
             }
             if apply_metadata_switch(a, &mut opts) {
                 continue;
@@ -1595,7 +1624,7 @@ fn extract_to_dir(
     password: Option<&str>,
     progress: Option<rar_core::ProgressCallback>,
 ) -> rar_core::Result<()> {
-    let data = std::fs::read(archive_path)?;
+    let data = read_archive_probe(archive_path)?;
     let kind = detect_archive_kind(&data);
     let options = ExtractOptions {
         password: password.map(str::to_string),
@@ -2105,6 +2134,9 @@ fn cmd_update(cmd: &str, args: &[String]) -> rar_core::Result<()> {
             continue;
         }
         if !stop && a.starts_with('-') && a.len() > 1 {
+            if apply_threads_switch(a, &mut opts) {
+                continue;
+            }
             if apply_metadata_switch(a, &mut opts) {
                 continue;
             }
@@ -2748,7 +2780,7 @@ fn cmd_list(cmd: &str, args: &[String]) -> rar_core::Result<()> {
         usage();
         return Ok(());
     };
-    let probe = std::fs::read(path)?;
+    let probe = read_archive_probe(path)?;
     if probe.len() >= 8 && probe[..8] == rar_core::format::types::RAR5_REV_MAGIC[..] {
         return cmd_rev(path);
     }

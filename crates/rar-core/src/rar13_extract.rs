@@ -34,7 +34,7 @@ impl Rar13VolumeSet {
         }
         let mut out = Vec::with_capacity(volumes.len());
         for data in volumes {
-            let archive = Rar13Archive::open(Cursor::new(data.clone()))?;
+            let archive = Rar13Archive::open(Cursor::new(data.as_slice()))?;
             out.push(Rar13Volume {
                 path: None,
                 data,
@@ -49,7 +49,7 @@ impl Rar13VolumeSet {
         let mut volumes = Vec::with_capacity(paths.len());
         for p in paths {
             let data = fs::read(&p)?;
-            let archive = Rar13Archive::open(Cursor::new(data.clone()))?;
+            let archive = Rar13Archive::open(Cursor::new(data.as_slice()))?;
             volumes.push(Rar13Volume {
                 path: Some(p),
                 data,

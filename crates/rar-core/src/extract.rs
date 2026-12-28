@@ -12,7 +12,7 @@ use crate::archive::Rar5Archive;
 use crate::codec::rar5::Rar5Unpacker;
 use crate::crypto::aes::cbc_decrypt;
 use crate::crypto::blake2sp::Blake2sp;
-use crate::crypto::crc::crc32;
+use crate::crypto::crc::{crc32, crc32_update};
 use crate::crypto::rar5::Rar5Keys;
 use crate::error::{RarError, Result};
 use crate::format::rar5::extra::{FileEncryption, Redirection};
@@ -519,6 +519,99 @@ fn read_data_area(reader: &mut dyn ReadSeek, offset: u64, size: u64) -> Result<V
     Ok(buf)
 }
 
+
+struct FileSink {
+    file: Option<File>,
+    blake: Blake2sp,
+    crc_state: u32,
+    seen: u64,
+    hash_enabled: bool,
+    compute_crc: bool,
+    compute_blake: bool,
+}
+
+impl FileSink {
+    fn new(
+        file: Option<File>,
+        hash_enabled: bool,
+        compute_crc: bool,
+        compute_blake: bool,
+    ) -> Self {
+        Self {
+            file,
+            blake: Blake2sp::new(),
+            crc_state: 0xFFFF_FFFF,
+            seen: 0,
+            hash_enabled,
+            compute_crc,
+            compute_blake,
+        }
+    }
+
+    #[inline]
+    fn write(&mut self, chunk: &[u8]) -> Result<()> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        self.seen += chunk.len() as u64;
+        if self.hash_enabled {
+            if self.compute_crc {
+                self.crc_state = crc32_update(self.crc_state, chunk);
+            }
+            if self.compute_blake {
+                self.blake.update(chunk);
+            }
+        }
+        if let Some(f) = self.file.as_mut() {
+            f.write_all(chunk)?;
+        }
+        Ok(())
+    }
+
+    fn finalize_blake(&mut self) -> [u8; 32] {
+        let blake = std::mem::replace(&mut self.blake, Blake2sp::new());
+        blake.finalize()
+    }
+
+    fn finalize_crc(&self) -> u32 {
+        self.crc_state ^ 0xFFFF_FFFF
+    }
+}
+
+struct TargetCleanup<'a> {
+    path: &'a Path,
+    armed: bool,
+}
+
+impl Drop for TargetCleanup<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(self.path);
+        }
+    }
+}
+
+fn stream_data_area<F>(
+    reader: &mut dyn ReadSeek,
+    offset: u64,
+    size: u64,
+    mut consume: F,
+) -> Result<()>
+where
+    F: FnMut(&[u8]) -> Result<()>,
+{
+    reader.seek(SeekFrom::Start(offset))?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut remaining = size;
+    while remaining > 0 {
+        let take = remaining.min(buf.len() as u64) as usize;
+        reader.read_exact(&mut buf[..take])?;
+        consume(&buf[..take])?;
+        remaining -= take as u64;
+    }
+    Ok(())
+}
+
 pub(crate) fn extract_core(
     volumes: &mut [&mut dyn ReadSeek],
     archives: &[&Rar5Archive],
@@ -736,55 +829,170 @@ pub(crate) fn extract_core(
                     keys_opt = Some(keys);
                 }
 
-                let mut raw_packed: Vec<u8> = Vec::new();
-                let mut total_packed: u64 = 0;
-                for part in parts {
-                    let pf = part
-                        .header
-                        .file_header()
-                        .ok_or(RarError::InvalidHeader("missing file header"))?;
-                    let archive = archives[part.volume];
-                    let offset = part.header.data_offset;
-                    let size = part.header.data_size;
-                    if offset
-                        .checked_add(size)
-                        .is_none_or(|end| end > archive.file_len)
-                    {
-                        return Err(RarError::Truncated("file data area"));
+                let is_store = file.compression.method == CompressionMethod::Store;
+
+                // Unencrypted stored files can be streamed directly from the
+                // volume readers without materializing the whole file.
+                if is_store && enc.is_none() {
+                    let mut total_packed: u64 = 0;
+                    for part in parts {
+                        let archive = archives[part.volume];
+                        let offset = part.header.data_offset;
+                        let size = part.header.data_size;
+                        if offset
+                            .checked_add(size)
+                            .is_none_or(|end| end > archive.file_len)
+                        {
+                            return Err(RarError::Truncated("file data area"));
+                        }
+                        total_packed = total_packed
+                            .checked_add(size)
+                            .ok_or(RarError::LimitExceeded("split file size"))?;
                     }
-                    let part_data = read_data_area(volumes[part.volume], offset, size)?;
-                    total_packed = total_packed
-                        .checked_add(size)
-                        .ok_or(RarError::LimitExceeded("split file size"))?;
-                    if part.header.flags & header_flags::DATA_CONTINUES_IN_NEXT != 0
-                        && options.verify_checksums
-                    {
-                        // Non-final split parts checksum the packed bytes in this
-                        // volume (not the whole decompressed file).
-                        let mut blake = Blake2sp::new();
-                        blake.update(&part_data);
-                        let hash = blake.finalize();
-                        verify_checksums(
-                            &file.name,
-                            pf,
-                            crc32(&part_data),
-                            &hash,
-                            keys_opt.as_ref(),
-                        )?;
+                    if total_packed != file.unpacked_size && !file.unpacked_size_unknown() {
+                        return Err(RarError::InvalidHeader(
+                            "stored file data size differs from unpacked size",
+                        ));
                     }
-                    raw_packed.extend_from_slice(&part_data);
                 }
 
-                let mut packed = if let Some(enc) = &enc {
-                    let keys = keys_opt.as_ref().unwrap();
-                    cbc_decrypt(&keys.key, &enc.iv, &raw_packed)?
-                } else {
-                    raw_packed
+                let existing = fs::symlink_metadata(&target).ok();
+                if let Some(meta) = &existing {
+                    if meta.is_dir() {
+                        return Err(RarError::PathNotSafe(format!(
+                            "cannot overwrite directory with file: {}",
+                            target.display()
+                        )));
+                    }
+                }
+                let skip_existing = existing.is_some() && !options.overwrite && !options.dry_run;
+
+                let mut cleanup = TargetCleanup {
+                    path: &target,
+                    armed: false,
+                };
+                let mut out_file: Option<File> = None;
+                if !options.dry_run && !skip_existing {
+                    if existing
+                        .as_ref()
+                        .is_some_and(|m| m.file_type().is_symlink())
+                    {
+                        fs::remove_file(&target)?;
+                    }
+                    let mut opts = OpenOptions::new();
+                    opts.write(true).create(true).truncate(true);
+                    out_file = Some(opts.open(&target)?);
+                    cleanup.armed = true;
+                }
+                let compute_crc = file.data_crc32.is_some();
+                let compute_blake = file
+                    .file_hash()
+                    .and_then(|h| h.as_blake2sp())
+                    .is_some();
+                let mut sink = FileSink::new(
+                    out_file,
+                    !skip_existing,
+                    compute_crc,
+                    compute_blake,
+                );
+
+                let progress_cb = options.progress.as_ref();
+                let base_done = done_bytes;
+                let report_partial = |produced: u64| {
+                    if let Some(cb) = progress_cb {
+                        let current = base_done.saturating_add(produced);
+                        cb.report(current, total_bytes.max(current));
+                    }
                 };
 
-                let is_store = file.compression.method == CompressionMethod::Store;
-                let data: Vec<u8> = if is_store {
-                    if enc.is_some() {
+                let file_progress_bytes;
+                if is_store && enc.is_none() {
+                    for part in parts {
+                        let pf = part
+                            .header
+                            .file_header()
+                            .ok_or(RarError::InvalidHeader("missing file header"))?;
+                        let offset = part.header.data_offset;
+                        let size = part.header.data_size;
+                        let verify_part = part.header.flags
+                            & header_flags::DATA_CONTINUES_IN_NEXT
+                            != 0
+                            && options.verify_checksums;
+                        let mut part_blake = Blake2sp::new();
+                        let mut part_crc = 0xFFFF_FFFFu32;
+                        stream_data_area(volumes[part.volume], offset, size, |chunk| {
+                            sink.write(chunk)?;
+                            if verify_part {
+                                part_blake.update(chunk);
+                                part_crc = crc32_update(part_crc, chunk);
+                            }
+                            report_partial(sink.seen);
+                            Ok(())
+                        })?;
+                        if verify_part {
+                            let hash = part_blake.finalize();
+                            verify_checksums(
+                                &file.name,
+                                pf,
+                                part_crc ^ 0xFFFF_FFFF,
+                                &hash,
+                                keys_opt.as_ref(),
+                            )?;
+                        }
+                    }
+                    file_progress_bytes = if file.unpacked_size_unknown() {
+                        sink.seen
+                    } else {
+                        file.unpacked_size
+                    };
+                } else {
+                    let mut raw_packed: Vec<u8> = Vec::new();
+                    let mut total_packed: u64 = 0;
+                    for part in parts {
+                        let pf = part
+                            .header
+                            .file_header()
+                            .ok_or(RarError::InvalidHeader("missing file header"))?;
+                        let archive = archives[part.volume];
+                        let offset = part.header.data_offset;
+                        let size = part.header.data_size;
+                        if offset
+                            .checked_add(size)
+                            .is_none_or(|end| end > archive.file_len)
+                        {
+                            return Err(RarError::Truncated("file data area"));
+                        }
+                        let part_data = read_data_area(volumes[part.volume], offset, size)?;
+                        total_packed = total_packed
+                            .checked_add(size)
+                            .ok_or(RarError::LimitExceeded("split file size"))?;
+                        if part.header.flags & header_flags::DATA_CONTINUES_IN_NEXT != 0
+                            && options.verify_checksums
+                        {
+                            // Non-final split parts checksum the packed bytes in this
+                            // volume (not the whole decompressed file).
+                            let mut blake = Blake2sp::new();
+                            blake.update(&part_data);
+                            let hash = blake.finalize();
+                            verify_checksums(
+                                &file.name,
+                                pf,
+                                crc32(&part_data),
+                                &hash,
+                                keys_opt.as_ref(),
+                            )?;
+                        }
+                        raw_packed.extend_from_slice(&part_data);
+                    }
+
+                    let mut packed = if let Some(enc) = &enc {
+                        let keys = keys_opt.as_ref().unwrap();
+                        cbc_decrypt(&keys.key, &enc.iv, &raw_packed)?
+                    } else {
+                        raw_packed
+                    };
+
+                    if is_store {
                         if file.unpacked_size_unknown() {
                             return Err(RarError::UnsupportedFeature(
                                 "encrypted stored file with unknown size".to_string(),
@@ -796,152 +1004,75 @@ pub(crate) fn extract_core(
                             return Err(RarError::Truncated("encrypted stored file data"));
                         }
                         packed.truncate(n);
-                        packed
-                    } else {
-                        if total_packed != file.unpacked_size && !file.unpacked_size_unknown() {
-                            return Err(RarError::InvalidHeader(
-                                "stored file data size differs from unpacked size",
-                            ));
+                        for chunk in packed.chunks(64 * 1024) {
+                            sink.write(chunk)?;
+                            report_partial(sink.seen);
                         }
-                        packed
+                        file_progress_bytes = file.unpacked_size;
+                    } else {
+                        let expected = if file.unpacked_size_unknown() {
+                            None
+                        } else {
+                            Some(file.unpacked_size)
+                        };
+                        unpacker.decode_file_with_stats_to(
+                            &packed,
+                            expected,
+                            file.compression.solid,
+                            file.compression.algorithm,
+                            file.compression.dictionary_size,
+                            Some(&report_partial),
+                            |chunk| sink.write(chunk),
+                        )?;
+                        file_progress_bytes = if file.unpacked_size_unknown() {
+                            sink.seen
+                        } else {
+                            file.unpacked_size
+                        };
                     }
-                } else {
-                    let expected = if file.unpacked_size_unknown() {
-                        None
-                    } else {
-                        Some(file.unpacked_size)
-                    };
-                    let progress_cb = options.progress.as_ref();
-                    let base_done = done_bytes;
-                    let report_partial = |produced: u64| {
-                        if let Some(cb) = progress_cb {
-                            let current = base_done.saturating_add(produced);
-                            cb.report(current, total_bytes.max(current));
-                        }
-                    };
-                    unpacker.decode_file_with_stats_progress(
-                        &packed,
-                        expected,
-                        file.compression.solid,
-                        file.compression.algorithm,
-                        file.compression.dictionary_size,
-                        Some(&report_partial),
-                    )?
-                    .0
-                };
+                }
 
-                let file_progress_bytes = if file.unpacked_size_unknown() {
-                    data.len() as u64
-                } else {
-                    file.unpacked_size
-                };
                 done_bytes = done_bytes.saturating_add(file_progress_bytes);
                 if let Some(cb) = &options.progress {
                     cb.report(done_bytes, total_bytes.max(done_bytes));
                 }
-
-                let existing = fs::symlink_metadata(&target).ok();
-                if let Some(meta) = &existing {
-                    if meta.is_dir() {
-                        return Err(RarError::PathNotSafe(format!(
-                            "cannot overwrite directory with file: {}",
-                            target.display()
-                        )));
-                    }
-                    if !options.overwrite && !options.dry_run {
-                        report.skipped += 1;
-                        continue;
-                    }
+                if skip_existing {
+                    report.skipped += 1;
+                    continue;
                 }
 
-                let mut out_file: Option<File> = None;
-                if !options.dry_run {
-                    // Always remove existing symlink first to avoid writing through it.
-                    if existing
-                        .as_ref()
-                        .is_some_and(|m| m.file_type().is_symlink())
-                    {
-                        fs::remove_file(&target)?;
+                let bytes_written = sink.seen;
+                let hash = sink.finalize_blake();
+                let crc = sink.finalize_crc();
+                let out_file = sink.file.take();
+                if options.verify_checksums {
+                    let (crc_done, hash_done) =
+                        verify_checksums(&file.name, file, crc, &hash, keys_opt.as_ref())?;
+                    if crc_done {
+                        report.crc_verified += 1;
                     }
-                    let mut opts = OpenOptions::new();
-                    opts.write(true).create(true).truncate(true);
-                    out_file = Some(opts.open(&target)?);
-                }
-
-                let mut blake = Blake2sp::new();
-                blake.update(&data);
-                let hash = blake.finalize();
-                let crc = crc32(&data);
-                let mut io_result: Result<()> = Ok(());
-                if let Some(f) = out_file.as_mut() {
-                    if let Err(e) = f.write_all(&data) {
-                        io_result = Err(RarError::Io(e));
+                    if hash_done {
+                        report.blake2sp_verified += 1;
                     }
                 }
-                let bytes_written = if io_result.is_ok() {
-                    data.len() as u64
-                } else {
-                    0
-                };
-
-                let verify_result = if io_result.is_ok() && options.verify_checksums {
-                    verify_checksums(&file.name, file, crc, &hash, keys_opt.as_ref())
-                } else {
-                    Ok((false, false))
-                };
-
-                match (io_result, verify_result) {
-                    (Ok(()), Ok((crc_done, hash_done))) => {
-                        if crc_done {
-                            report.crc_verified += 1;
-                        }
-                        if hash_done {
-                            report.blake2sp_verified += 1;
-                        }
-                        if let Some(mut f) = out_file {
-                            if let Err(e) = f.flush() {
-                                let _ = fs::remove_file(&target);
-                                return Err(RarError::Io(e));
-                            }
-                            let (mtime, atime) = member_times(file);
-                            if options.restore_times {
-                                if let Err(e) = apply_times_to_file(&f, mtime, atime) {
-                                    let _ = fs::remove_file(&target);
-                                    return Err(e);
-                                }
-                            }
-                            drop(f);
-                            if options.restore_attributes {
-                                if let Err(e) =
-                                    apply_permissions(&target, file.attributes, file.host_os)
-                                {
-                                    let _ = fs::remove_file(&target);
-                                    return Err(e);
-                                }
-                            }
-                        }
-                        report.bytes_written += bytes_written;
-                        report.files += 1;
+                if let Some(mut f) = out_file {
+                    if let Err(e) = f.flush() {
+                        return Err(RarError::Io(e));
                     }
-                    (Err(e), _) => {
-                        if let Some(f) = out_file {
-                            drop(f);
+                    let (mtime, atime) = member_times(file);
+                    if options.restore_times {
+                        if let Err(e) = apply_times_to_file(&f, mtime, atime) {
+                            return Err(e);
                         }
-                        if !options.dry_run {
-                            let _ = fs::remove_file(&target);
-                        }
-                        return Err(e);
                     }
-                    (Ok(()), Err(e)) => {
-                        if let Some(f) = out_file {
-                            drop(f);
-                        }
-                        if !options.dry_run {
-                            let _ = fs::remove_file(&target);
-                        }
-                        return Err(e);
+                    drop(f);
+                    if options.restore_attributes {
+                        apply_permissions(&target, file.attributes, file.host_os)?;
                     }
                 }
+                cleanup.armed = false;
+                report.bytes_written += bytes_written;
+                report.files += 1;
             }
         }
     }

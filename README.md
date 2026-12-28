@@ -36,6 +36,7 @@ Both crates are written in pure Rust with **no external dependencies** and
 - **Archive creation**:
   - RAR5/RAR7 writer with LZ77 + Huffman compression, automatic store/compress
     selection, solid groups, encoder filters (`Delta`, `E8`, `E8E9`, `ARM`),
+    optional multi-threaded compression of independent files (`-mt<N>`),
     multi-volume splitting, RR5/recovery volumes and AES-256 encryption,
   - RAR4 writer (RAR 4.20-style container) with stored/compressed members,
     filters, multi-volume splitting, RR4/recovery volumes and encryption.

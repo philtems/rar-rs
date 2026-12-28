@@ -13,12 +13,15 @@ pub mod rr;
 pub use filter::{EncoderFilterOptions, FilterMode};
 pub use rar4::create_archive_rar4;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::env;
-use std::fs;
-use std::io::Read;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::crypto::aes::cbc_encrypt;
 use crate::crypto::blake2sp::blake2sp;
@@ -156,6 +159,9 @@ pub struct WriteOptions {
     pub attached_services: BTreeMap<String, AttachedServices>,
     /// Optional progress callback receiving cumulative input bytes processed.
     pub progress: Option<ProgressCallback>,
+    /// Number of worker threads for independent files of non-solid archives.
+    /// 1 = sequential (default). Solid archives are always sequential.
+    pub threads: usize,
 }
 
 impl Default for WriteOptions {
@@ -185,6 +191,7 @@ impl Default for WriteOptions {
             metadata: MetadataOptions::default(),
             attached_services: BTreeMap::new(),
             progress: None,
+            threads: 1,
         }
     }
 }
@@ -202,9 +209,18 @@ pub struct WriteReport {
 
 #[derive(Debug, Clone)]
 enum EntryKind {
-    File { data: Vec<u8> },
+    File { path: PathBuf },
     Dir,
     Symlink { target: String },
+}
+
+impl InputEntry {
+    fn read_file_data(&self) -> Result<Vec<u8>> {
+        match &self.kind {
+            EntryKind::File { path } => Ok(fs::read(path)?),
+            _ => Ok(Vec::new()),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -388,7 +404,6 @@ fn collect_input(
             collect_input(&child, Some(&child_name), out)?;
         }
     } else if meta.is_file() {
-        let data = fs::read(path)?;
         let name = if name.is_empty() {
             path.file_name()
                 .map(|s| s.to_string_lossy().into_owned())
@@ -398,8 +413,10 @@ fn collect_input(
         };
         out.push(InputEntry {
             name,
-            size: data.len() as u64,
-            kind: EntryKind::File { data },
+            size: meta.len(),
+            kind: EntryKind::File {
+                path: path.to_path_buf(),
+            },
             mtime,
             mtime_ns,
             ctime,
@@ -900,10 +917,10 @@ fn build_entry_metadata_extras(entry: &InputEntry, options: &WriteOptions) -> (V
     (extra, has_time)
 }
 
-struct PreparedFile {
+struct PreparedFile<'a> {
     name: String,
     data_len: u64,
-    packed: Vec<u8>,
+    packed: Cow<'a, [u8]>,
     compression_raw: u64,
     mtime: Option<u32>,
     mode: u64,
@@ -919,7 +936,7 @@ struct PreparedFile {
 }
 
 fn build_file_part_header_plain(
-    prep: &PreparedFile,
+    prep: &PreparedFile<'_>,
     data_size: u64,
     from_prev: bool,
     in_next: bool,
@@ -1055,6 +1072,38 @@ struct QoEntry {
     header: Vec<u8>,
 }
 
+static SPOOL_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct SpoolGuard {
+    path: PathBuf,
+}
+
+impl Drop for SpoolGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn create_spool_dir(archive_path: &Path) -> Result<PathBuf> {
+    let parent = archive_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let n = SPOOL_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = parent.join(format!(
+        ".rar-rs-spool-{}-{}-{}",
+        std::process::id(),
+        stamp,
+        n
+    ));
+    fs::create_dir(&dir)?;
+    Ok(dir)
+}
+
 struct VolumeWriter<'a> {
     options: &'a WriteOptions,
     header_key: Option<[u8; 32]>,
@@ -1065,8 +1114,10 @@ struct VolumeWriter<'a> {
     has_qo: bool,
     service_enc_ctx: Option<FileEncData>,
     volume_size: Option<u64>,
-    volumes: Vec<Vec<u8>>,
-    body: Vec<u8>,
+    spool_dir: PathBuf,
+    volumes: Vec<PathBuf>,
+    volume_file: Option<File>,
+    body_len: usize,
     volume_index: usize,
     comment: Option<Vec<u8>>,
     qo_entries: Vec<QoEntry>,
@@ -1074,6 +1125,35 @@ struct VolumeWriter<'a> {
 }
 
 impl<'a> VolumeWriter<'a> {
+    fn open_volume(&mut self) -> Result<()> {
+        let path = self
+            .spool_dir
+            .join(format!("vol_{}.tmp", self.volume_index));
+        let mut file = File::create(&path)?;
+        let prefix_len = self.current_prefix_len(self.volume_index)?;
+        if prefix_len > 0 {
+            let zeros = vec![0u8; prefix_len];
+            file.write_all(&zeros)?;
+        }
+        self.volumes.push(path);
+        self.volume_file = Some(file);
+        self.body_len = 0;
+        self.qo_entries.clear();
+        Ok(())
+    }
+
+    fn write_body(&mut self, data: &[u8]) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let f = self
+            .volume_file
+            .as_mut()
+            .ok_or(RarError::InvalidHeader("volume file closed"))?;
+        f.write_all(data)?;
+        self.body_len += data.len();
+        Ok(())
+    }
     fn main_disk_len(&self, volume_index: usize) -> Result<usize> {
         let mut flags = 0x1u64; // assume volume flag for length measurement
         if volume_index > 0 {
@@ -1297,19 +1377,20 @@ impl<'a> VolumeWriter<'a> {
 
     fn append_file_header_disk(&mut self, disk: Vec<u8>) -> Result<()> {
         if self.has_qo {
-            let offset = (self.current_prefix_len(self.volume_index)? + self.body.len()) as u64;
-            self.body.extend_from_slice(&disk);
+            let offset =
+                (self.current_prefix_len(self.volume_index)? + self.body_len) as u64;
+            self.write_body(&disk)?;
             self.qo_entries.push(QoEntry {
                 offset,
                 header: disk,
             });
         } else {
-            self.body.extend_from_slice(&disk);
+            self.write_body(&disk)?;
         }
         Ok(())
     }
 
-    fn finalize_current(&self, is_last: bool) -> Result<Vec<u8>> {
+    fn finalize_current(&mut self, is_last: bool) -> Result<()> {
         let main_disk_len = self.main_disk_len(self.volume_index)?;
         let volume_flag = self.volume_index > 0 || !is_last;
         let mut archive_flags = 0u64;
@@ -1326,7 +1407,7 @@ impl<'a> VolumeWriter<'a> {
             archive_flags |= 0x8;
         }
         let comment_len = self.comment_block_len(self.volume_index)?;
-        let before_qo = main_disk_len + comment_len + self.body.len();
+        let before_qo = main_disk_len + comment_len + self.body_len;
         let qo_offset_rel = if self.has_qo {
             Some(before_qo as u64)
         } else {
@@ -1364,49 +1445,77 @@ impl<'a> VolumeWriter<'a> {
         if main_disk.len() != main_disk_len {
             return Err(RarError::InvalidHeader("main header length changed"));
         }
-        let mut vol = Vec::new();
-        vol.extend_from_slice(RAR5_MAGIC);
+        let mut prefix = Vec::new();
+        prefix.extend_from_slice(RAR5_MAGIC);
         if let Some(t4) = &self.type4_header {
-            vol.extend_from_slice(t4);
+            prefix.extend_from_slice(t4);
         }
-        vol.extend_from_slice(&main_disk);
+        prefix.extend_from_slice(&main_disk);
         if self.volume_index == 0 {
             if let Some(c) = &self.comment {
                 let iv_vec = random_bytes(16)?;
                 let mut iv = [0u8; 16];
                 iv.copy_from_slice(&iv_vec);
                 let (hd, data_disk) = self.comment_parts_with_iv(c, iv)?;
-                vol.extend_from_slice(&hd);
-                vol.extend_from_slice(&data_disk);
+                prefix.extend_from_slice(&hd);
+                prefix.extend_from_slice(&data_disk);
             }
         }
-        vol.extend_from_slice(&self.body);
-        if let Some((qh, qd)) = qo_parts {
-            vol.extend_from_slice(&qh);
-            vol.extend_from_slice(&qd);
+        let prefix_len = self.current_prefix_len(self.volume_index)?;
+        if prefix.len() != prefix_len {
+            return Err(RarError::InvalidHeader("volume prefix length changed"));
+        }
+        let body_end = (prefix.len() as u64)
+            .checked_add(self.body_len as u64)
+            .ok_or(RarError::LimitExceeded("volume body offset"))?;
+        {
+            let f = self
+                .volume_file
+                .as_mut()
+                .ok_or(RarError::InvalidHeader("volume file closed"))?;
+            f.seek(SeekFrom::Start(0))?;
+            f.write_all(&prefix)?;
+            f.seek(SeekFrom::Start(body_end))?;
+            if let Some((qh, qd)) = qo_parts {
+                f.write_all(&qh)?;
+                f.write_all(&qd)?;
+            }
         }
         if self.has_rr {
+            let path = self.volumes[self.volume_index].clone();
+            let vol = fs::read(&path)?;
             let percent = self.options.recovery_percent.unwrap_or(3);
             let (rr_header_plain, rr_data) = rr::build_rr_service(&vol, percent)?;
             // Like RAR 7.30, -hp encrypts the RR header with the header key but
             // leaves the recovery data area in clear (no FileEncryption extra).
-            let rr_header_disk = encode_header_disk(rr_header_plain, self.header_key.as_ref())?;
-            vol.extend_from_slice(&rr_header_disk);
-            vol.extend_from_slice(&rr_data);
+            let rr_header_disk =
+                encode_header_disk(rr_header_plain, self.header_key.as_ref())?;
+            let f = self
+                .volume_file
+                .as_mut()
+                .ok_or(RarError::InvalidHeader("volume file closed"))?;
+            f.seek(SeekFrom::End(0))?;
+            f.write_all(&rr_header_disk)?;
+            f.write_all(&rr_data)?;
         }
         let end_flags = if is_last { 0u8 } else { 1u8 };
         let end_plain = build_header(5, 0x4, &[end_flags], &[], None)?;
         let end_disk = encode_header_disk(end_plain, self.header_key.as_ref())?;
-        vol.extend_from_slice(&end_disk);
-        Ok(vol)
+        let f = self
+            .volume_file
+            .as_mut()
+            .ok_or(RarError::InvalidHeader("volume file closed"))?;
+        f.seek(SeekFrom::End(0))?;
+        f.write_all(&end_disk)?;
+        f.flush()?;
+        Ok(())
     }
 
     fn start_new_volume(&mut self) -> Result<()> {
-        let vol = self.finalize_current(false)?;
-        self.volumes.push(vol);
+        self.finalize_current(false)?;
+        self.volume_file = None;
         self.volume_index += 1;
-        self.body.clear();
-        self.qo_entries.clear();
+        self.open_volume()?;
         Ok(())
     }
 
@@ -1416,10 +1525,10 @@ impl<'a> VolumeWriter<'a> {
             loop {
                 let cap = self.capacity(self.volume_index)?.unwrap();
                 let qo_inc = self.qo_entry_increment(disk_len)?;
-                if self.body.len() + disk_len + qo_inc <= cap {
+                if self.body_len + disk_len + qo_inc <= cap {
                     break;
                 }
-                if self.body.is_empty() {
+                if self.body_len == 0 {
                     return Err(RarError::LimitExceeded("volume size too small for header"));
                 }
                 self.start_new_volume()?;
@@ -1429,15 +1538,15 @@ impl<'a> VolumeWriter<'a> {
         self.append_file_header_disk(disk)
     }
 
-    fn write_file(&mut self, prep: &PreparedFile) -> Result<()> {
+    fn write_file(&mut self, prep: &PreparedFile<'_>) -> Result<()> {
         self.write_file_inner(prep, true)
     }
 
-    fn write_attached_service(&mut self, prep: &PreparedFile) -> Result<()> {
+    fn write_attached_service(&mut self, prep: &PreparedFile<'_>) -> Result<()> {
         self.write_file_inner(prep, false)
     }
 
-    fn write_file_inner(&mut self, prep: &PreparedFile, register_qo: bool) -> Result<()> {
+    fn write_file_inner(&mut self, prep: &PreparedFile<'_>, register_qo: bool) -> Result<()> {
         let total = prep.packed.len();
         if total == 0 {
             let plain = build_file_part_header_plain(prep, 0, false, false, true, 0, &[0u8; 32])?;
@@ -1448,17 +1557,17 @@ impl<'a> VolumeWriter<'a> {
             if self.volume_size.is_some() {
                 loop {
                     let cap = self.capacity(self.volume_index)?.unwrap();
-                    if self.body.len() + disk_len <= cap {
+                    if self.body_len + disk_len <= cap {
                         break;
                     }
-                    if self.body.is_empty() {
+                    if self.body_len == 0 {
                         return Err(RarError::LimitExceeded("volume size too small for header"));
                     }
                     self.start_new_volume()?;
                 }
             }
             let disk = encode_header_disk(plain, self.header_key.as_ref())?;
-            self.body.extend_from_slice(&disk);
+            self.write_body(&disk)?;
             return Ok(());
         }
         let mut offset = 0usize;
@@ -1472,8 +1581,8 @@ impl<'a> VolumeWriter<'a> {
                     chunk = remaining_data;
                     break;
                 };
-                if self.body.len() >= cap {
-                    if self.body.is_empty() {
+                if self.body_len >= cap {
+                    if self.body_len == 0 {
                         return Err(RarError::LimitExceeded(
                             "volume size too small for file header",
                         ));
@@ -1481,7 +1590,7 @@ impl<'a> VolumeWriter<'a> {
                     self.start_new_volume()?;
                     continue;
                 }
-                let avail = cap - self.body.len();
+                let avail = cap - self.body_len;
                 let mut candidate = remaining_data;
                 let mut ok = false;
                 for _ in 0..8 {
@@ -1518,7 +1627,7 @@ impl<'a> VolumeWriter<'a> {
                     candidate = new_candidate;
                 }
                 if !ok {
-                    if self.body.is_empty() {
+                    if self.body_len == 0 {
                         return Err(RarError::LimitExceeded(
                             "volume size too small for file data",
                         ));
@@ -1534,7 +1643,8 @@ impl<'a> VolumeWriter<'a> {
             }
             let is_final = chunk == remaining_data;
             let in_next = !is_final;
-            let chunk_data = &prep.packed[offset..offset + chunk];
+            let packed_bytes: &[u8] = prep.packed.as_ref();
+            let chunk_data = &packed_bytes[offset..offset + chunk];
             let (chunk_crc, chunk_hash) = if is_final {
                 (0u32, [0u8; 32])
             } else if prep.hash_blake {
@@ -1555,9 +1665,9 @@ impl<'a> VolumeWriter<'a> {
             if register_qo {
                 self.append_file_header_disk(disk)?;
             } else {
-                self.body.extend_from_slice(&disk);
+                self.write_body(&disk)?;
             }
-            self.body.extend_from_slice(chunk_data);
+            self.write_body(chunk_data)?;
             offset += chunk;
             first_part = false;
             if offset < total {
@@ -1567,10 +1677,10 @@ impl<'a> VolumeWriter<'a> {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<Vec<Vec<u8>>> {
-        let vol = self.finalize_current(true)?;
-        self.volumes.push(vol);
-        Ok(self.volumes)
+    fn finish(mut self) -> Result<Vec<PathBuf>> {
+        self.finalize_current(true)?;
+        self.volume_file = None;
+        Ok(std::mem::take(&mut self.volumes))
     }
 }
 
@@ -1639,13 +1749,100 @@ fn validate_stream_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn build_attached_service_prep(
+fn prepare_non_solid_file(
+    entry: &InputEntry,
+    data: Vec<u8>,
+    encoder: &mut LzEncoder,
+    options: &WriteOptions,
+    file_enc_ctx: Option<&FileEncData>,
+    dict_power: u64,
+    progress: Option<&dyn Fn(u64)>,
+) -> Result<PreparedFile<'static>> {
+    let data_len = data.len();
+    let store_raw = dict_power << 10;
+    let real_crc = crc32(&data);
+    let real_blake = if options.hash_blake2sp {
+        Some(blake2sp(&data))
+    } else {
+        None
+    };
+    let (packed, compression_raw): (Cow<'static, [u8]>, u64) = if data.is_empty() {
+        (Cow::Owned(Vec::new()), store_raw)
+    } else if options.method == 0 {
+        (Cow::Owned(data), store_raw)
+    } else {
+        let packed = encoder.encode_with_filters_progress(
+            &data,
+            false,
+            &options.filters,
+            progress,
+        )?;
+        if packed.len() < data.len() {
+            let raw = ((options.method as u64) << 7) | (dict_power << 10);
+            (Cow::Owned(packed), raw)
+        } else {
+            (Cow::Owned(data), store_raw)
+        }
+    };
+    let mut enc_data = None;
+    let mut final_crc = real_crc;
+    let mut final_hash = real_blake;
+    let mut packed = packed;
+    if let Some(ctx) = file_enc_ctx {
+        let iv_vec = random_bytes(16)?;
+        let mut iv = [0u8; 16];
+        iv.copy_from_slice(&iv_vec);
+        let mut padded = match packed {
+            Cow::Borrowed(bytes) => bytes.to_vec(),
+            Cow::Owned(bytes) => bytes,
+        };
+        let rem = padded.len() % 16;
+        if rem != 0 {
+            padded.resize(padded.len() + 16 - rem, 0);
+        }
+        packed = Cow::Owned(cbc_encrypt(&ctx.keys.key, &iv, &padded)?);
+        final_crc = ctx.keys.tweak_crc32(real_crc);
+        if let Some(h) = real_blake {
+            final_hash = Some(ctx.keys.tweak_hash(&h));
+        }
+        enc_data = Some(FileEncData {
+            salt: ctx.salt,
+            iv,
+            check: ctx.check,
+            keys: ctx.keys.clone(),
+            kdf_count: ctx.kdf_count,
+        });
+    }
+    let (metadata_extra, has_time_extra) = build_entry_metadata_extras(entry, options);
+    Ok(PreparedFile {
+        name: entry.name.clone(),
+        data_len: data_len as u64,
+        packed,
+        compression_raw,
+        mtime: if options.metadata.store_mtime {
+            entry.mtime
+        } else {
+            None
+        },
+        mode: entry.mode,
+        enc: enc_data,
+        hash_blake: options.hash_blake2sp,
+        final_crc,
+        final_hash,
+        metadata_extra,
+        has_time_extra,
+        header_type: 2,
+        common_flags: 0,
+    })
+}
+
+fn build_attached_service_prep<'a>(
     service_name: &str,
     data: &[u8],
     service_data_name: Option<&str>,
     options: &WriteOptions,
     file_enc_ctx: Option<&FileEncData>,
-) -> Result<PreparedFile> {
+) -> Result<PreparedFile<'a>> {
     let real_crc = crc32(data);
     let real_hash = if options.hash_blake2sp {
         Some(blake2sp(data))
@@ -1684,7 +1881,7 @@ fn build_attached_service_prep(
     Ok(PreparedFile {
         name: service_name.to_string(),
         data_len: data.len() as u64,
-        packed,
+        packed: Cow::Owned(packed),
         compression_raw: 0,
         mtime: None,
         mode: 0,
@@ -1783,10 +1980,7 @@ pub fn create_archive(
     }
     let total_bytes: u64 = regular
         .iter()
-        .map(|entry| match &entry.kind {
-            EntryKind::File { data } => data.len() as u64,
-            _ => 0,
-        })
+        .map(|entry| entry.size)
         .fold(0u64, u64::saturating_add);
     if let Some(cb) = &options.progress {
         cb.report(0, total_bytes);
@@ -1841,6 +2035,10 @@ pub fn create_archive(
     } else {
         None
     };
+    let spool_dir = create_spool_dir(&archive_path)?;
+    let _spool_guard = SpoolGuard {
+        path: spool_dir.clone(),
+    };
     let mut writer = VolumeWriter {
         options,
         header_key,
@@ -1851,15 +2049,22 @@ pub fn create_archive(
         has_qo,
         service_enc_ctx,
         volume_size: options.volume_size,
+        spool_dir,
         volumes: Vec::new(),
-        body: Vec::new(),
+        volume_file: None,
+        body_len: 0,
         volume_index: 0,
         comment: options.comment.as_ref().map(|s| s.as_bytes().to_vec()),
         qo_entries: Vec::new(),
         main_metadata_extra,
     };
+    writer.open_volume()?;
 
-    let mut encoder = LzEncoder::with_dictionary_and_method(dict_size as u32, options.method);
+    let mut encoder = if !solid_archive && options.method >= 4 {
+        LzEncoder::with_dictionary_method_and_key_table(dict_size as u32, options.method)
+    } else {
+        LzEncoder::with_dictionary_and_method(dict_size as u32, options.method)
+    };
     let mut solid_state_active = false;
     let mut group_files = 0usize;
     let mut group_bytes = 0u64;
@@ -1867,200 +2072,321 @@ pub fn create_archive(
     let mut solid_groups = 0usize;
     let mut report = WriteReport::default();
 
-    for entry in &regular {
-        let data = match &entry.kind {
-            EntryKind::File { data } => data,
-            _ => unreachable!(),
-        };
-        let mut solid_continue = false;
-        if solid_archive {
-            if options.solid_reset_per_volume
-                && writer.volume_index > 0
-                && writer.body.is_empty()
-                && solid_state_active
-            {
-                solid_state_active = false;
-                group_files = 0;
-                group_bytes = 0;
-                group_ext = None;
+    if !solid_archive && options.threads > 1 && regular.len() > 1 {
+        let workers = options.threads.min(regular.len()).min(64);
+        let mut parallel_result: Result<()> = Ok(());
+        let next_idx = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let (tx, rx) = mpsc::sync_channel::<(usize, Result<PreparedFile<'static>>)>(workers);
+            let next_idx_ref = &next_idx;
+            let regular_ref = &regular;
+            let options_ref = options;
+            let enc_ctx_ref = file_enc_ctx.as_ref();
+            for _ in 0..workers {
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    let mut encoder = if options_ref.method >= 4 {
+                        LzEncoder::with_dictionary_method_and_key_table(
+                            dict_size as u32,
+                            options_ref.method,
+                        )
+                    } else {
+                        LzEncoder::with_dictionary_and_method(
+                            dict_size as u32,
+                            options_ref.method,
+                        )
+                    };
+                    loop {
+                        let idx = next_idx_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= regular_ref.len() {
+                            break;
+                        }
+                        let entry = &regular_ref[idx];
+                        let res = (|| -> Result<PreparedFile<'static>> {
+                            let file_data = entry.read_file_data()?;
+                            prepare_non_solid_file(
+                                entry,
+                                file_data,
+                                &mut encoder,
+                                options_ref,
+                                enc_ctx_ref,
+                                dict_power,
+                                None,
+                            )
+                        })();
+                        if tx.send((idx, res)).is_err() {
+                            break;
+                        }
+                    }
+                });
             }
-            if solid_state_active {
-                let mut reset = false;
-                if let Some(n) = options.solid_reset_files {
-                    if group_files >= n {
-                        reset = true;
+            drop(tx);
+            let mut ready: BTreeMap<usize, Result<PreparedFile<'static>>> = BTreeMap::new();
+            let mut next_write = 0usize;
+            while next_write < regular.len() {
+                match rx.recv() {
+                    Ok((idx, res)) => {
+                        ready.insert(idx, res);
+                    }
+                    Err(_) => {
+                        parallel_result = Err(RarError::Io(std::io::Error::other(
+                            "compression worker stopped",
+                        )));
+                        break;
                     }
                 }
-                if options.solid_reset_on_ext_change {
-                    let ext = extension_of(&entry.name);
-                    if group_ext.as_deref() != Some(ext) {
-                        reset = true;
+                while let Some(res) = ready.remove(&next_write) {
+                    let prep = match res {
+                        Ok(p) => p,
+                        Err(e) => {
+                            parallel_result = Err(e);
+                            break;
+                        }
+                    };
+                    let entry = &regular[next_write];
+                    let write_res = (|| -> Result<()> {
+                        writer.write_file(&prep)?;
+                        if let Some(svcs) = attached_services_for(options, &entry.name) {
+                            if let Some(acl) = &svcs.acl {
+                                let svc_prep = build_attached_service_prep(
+                                    "ACL",
+                                    acl,
+                                    None,
+                                    options,
+                                    file_enc_ctx.as_ref(),
+                                )?;
+                                writer.write_attached_service(&svc_prep)?;
+                            }
+                            for (stream_name, stream_data) in &svcs.streams {
+                                validate_stream_name(stream_name)?;
+                                let svc_prep = build_attached_service_prep(
+                                    "STM",
+                                    stream_data,
+                                    Some(stream_name),
+                                    options,
+                                    file_enc_ctx.as_ref(),
+                                )?;
+                                writer.write_attached_service(&svc_prep)?;
+                            }
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = write_res {
+                        parallel_result = Err(e);
+                        break;
                     }
-                }
-                if let Some(b) = options.solid_reset_bytes {
-                    if group_bytes >= b {
-                        reset = true;
+                    report.files += 1;
+                    done_bytes = done_bytes.saturating_add(prep.data_len);
+                    if let Some(cb) = &options.progress {
+                        cb.report(done_bytes, total_bytes.max(done_bytes));
                     }
+                    next_write += 1;
                 }
-                solid_continue = !reset;
+                if parallel_result.is_err() {
+                    break;
+                }
             }
-        }
-
-        let progress_cb = options.progress.as_ref();
-        let base_done = done_bytes;
-        let report_partial = |produced: u64| {
-            if let Some(cb) = progress_cb {
-                let current = base_done.saturating_add(produced);
-                cb.report(current, total_bytes.max(current));
-            }
-        };
-        let (mut packed, compression_raw) = if data.is_empty() {
+        });
+        parallel_result?;
+    } else {
+        for entry in &regular {
+            let file_data = entry.read_file_data()?;
+            let data = file_data.as_slice();
+            let mut solid_continue = false;
             if solid_archive {
-                solid_state_active = false;
-                group_files = 0;
-                group_bytes = 0;
-                group_ext = None;
-            }
-            (Vec::new(), store_raw)
-        } else if solid_archive {
-            if solid_continue {
-                encoder.begin_undo();
-            }
-            let packed = encoder.encode_with_filters_progress(
-                data,
-                solid_continue,
-                &options.filters,
-                Some(&report_partial),
-            )?;
-            if packed.len() >= data.len() {
-                // Incompressible member: store it raw. A stored file has no
-                // compressed stream and therefore must not alter the solid
-                // compression state used by the previous/next compressed file.
-                if solid_continue {
-                    encoder.rollback_undo();
-                    group_files += 1;
-                    group_bytes += data.len() as u64;
-                } else {
+                if options.solid_reset_per_volume
+                    && writer.volume_index > 0
+                    && writer.body_len == 0
+                    && solid_state_active
+                {
                     solid_state_active = false;
                     group_files = 0;
                     group_bytes = 0;
                     group_ext = None;
                 }
-                let raw = store_raw | if solid_continue { 0x40 } else { 0 };
-                (data.clone(), raw)
-            } else {
-                if solid_continue {
-                    encoder.commit_undo();
-                } else {
-                    solid_groups += 1;
+                if solid_state_active {
+                    let mut reset = false;
+                    if let Some(n) = options.solid_reset_files {
+                        if group_files >= n {
+                            reset = true;
+                        }
+                    }
+                    if options.solid_reset_on_ext_change {
+                        let ext = extension_of(&entry.name);
+                        if group_ext.as_deref() != Some(ext) {
+                            reset = true;
+                        }
+                    }
+                    if let Some(b) = options.solid_reset_bytes {
+                        if group_bytes >= b {
+                            reset = true;
+                        }
+                    }
+                    solid_continue = !reset;
+                }
+            }
+
+            let progress_cb = options.progress.as_ref();
+            let base_done = done_bytes;
+            let report_partial = |produced: u64| {
+                if let Some(cb) = progress_cb {
+                    let current = base_done.saturating_add(produced);
+                    cb.report(current, total_bytes.max(current));
+                }
+            };
+            let (packed, compression_raw): (Cow<'_, [u8]>, u64) = if data.is_empty() {
+                if solid_archive {
+                    solid_state_active = false;
                     group_files = 0;
                     group_bytes = 0;
                     group_ext = None;
                 }
-                group_files += 1;
-                group_bytes += data.len() as u64;
-                if group_ext.is_none() {
-                    group_ext = Some(extension_of(&entry.name).to_string());
+                (Cow::Borrowed(&[]), store_raw)
+            } else if solid_archive {
+                if solid_continue {
+                    encoder.begin_undo();
                 }
-                solid_state_active = true;
-                let raw = ((options.method as u64) << 7)
-                    | if solid_continue { 0x40 } else { 0 }
-                    | (dict_power << 10);
-                (packed, raw)
-            }
-        } else if options.method == 0 {
-            (data.clone(), store_raw)
-        } else {
-            let packed = encoder.encode_with_filters_progress(
-                data,
-                false,
-                &options.filters,
-                Some(&report_partial),
-            )?;
-            if packed.len() < data.len() {
-                let raw = ((options.method as u64) << 7) | (dict_power << 10);
-                (packed, raw)
+                let packed = encoder.encode_with_filters_progress(
+                    data,
+                    solid_continue,
+                    &options.filters,
+                    Some(&report_partial),
+                )?;
+                if packed.len() >= data.len() {
+                    // Incompressible member: store it raw. A stored file has no
+                    // compressed stream and therefore must not alter the solid
+                    // compression state used by the previous/next compressed file.
+                    if solid_continue {
+                        encoder.rollback_undo();
+                        group_files += 1;
+                        group_bytes += data.len() as u64;
+                    } else {
+                        solid_state_active = false;
+                        group_files = 0;
+                        group_bytes = 0;
+                        group_ext = None;
+                    }
+                    let raw = store_raw | if solid_continue { 0x40 } else { 0 };
+                    (Cow::Borrowed(data), raw)
+                } else {
+                    if solid_continue {
+                        encoder.commit_undo();
+                    } else {
+                        solid_groups += 1;
+                        group_files = 0;
+                        group_bytes = 0;
+                        group_ext = None;
+                    }
+                    group_files += 1;
+                    group_bytes += data.len() as u64;
+                    if group_ext.is_none() {
+                        group_ext = Some(extension_of(&entry.name).to_string());
+                    }
+                    solid_state_active = true;
+                    let raw = ((options.method as u64) << 7)
+                        | if solid_continue { 0x40 } else { 0 }
+                        | (dict_power << 10);
+                    (Cow::Owned(packed), raw)
+                }
+            } else if options.method == 0 {
+                (Cow::Borrowed(data), store_raw)
             } else {
-                (data.clone(), store_raw)
-            }
-        };
+                let packed = encoder.encode_with_filters_progress(
+                    data,
+                    false,
+                    &options.filters,
+                    Some(&report_partial),
+                )?;
+                if packed.len() < data.len() {
+                    let raw = ((options.method as u64) << 7) | (dict_power << 10);
+                    (Cow::Owned(packed), raw)
+                } else {
+                    (Cow::Borrowed(data), store_raw)
+                }
+            };
 
-        let real_crc = crc32(data);
-        let real_blake = if options.hash_blake2sp {
-            Some(blake2sp(data))
-        } else {
-            None
-        };
-        let mut enc_data = None;
-        let mut final_crc = real_crc;
-        let mut final_hash = real_blake;
-        if let Some(ctx) = &file_enc_ctx {
-            let iv_vec = random_bytes(16)?;
-            let mut iv = [0u8; 16];
-            iv.copy_from_slice(&iv_vec);
-            let mut padded = packed.clone();
-            let rem = padded.len() % 16;
-            if rem != 0 {
-                padded.resize(padded.len() + 16 - rem, 0);
-            }
-            packed = cbc_encrypt(&ctx.keys.key, &iv, &padded)?;
-            final_crc = ctx.keys.tweak_crc32(real_crc);
-            if let Some(h) = real_blake {
-                final_hash = Some(ctx.keys.tweak_hash(&h));
-            }
-            enc_data = Some(FileEncData {
-                salt: ctx.salt,
-                iv,
-                check: ctx.check,
-                keys: ctx.keys.clone(),
-                kdf_count: ctx.kdf_count,
-            });
-        }
-        let (metadata_extra, has_time_extra) = build_entry_metadata_extras(entry, options);
-        let prep = PreparedFile {
-            name: entry.name.clone(),
-            data_len: data.len() as u64,
-            packed,
-            compression_raw,
-            mtime: if options.metadata.store_mtime {
-                entry.mtime
+            let real_crc = crc32(data);
+            let real_blake = if options.hash_blake2sp {
+                Some(blake2sp(data))
             } else {
                 None
-            },
-            mode: entry.mode,
-            enc: enc_data,
-            hash_blake: options.hash_blake2sp,
-            final_crc,
-            final_hash,
-            metadata_extra,
-            has_time_extra,
-            header_type: 2,
-            common_flags: 0,
-        };
-        writer.write_file(&prep)?;
-        if let Some(svcs) = attached_services_for(options, &entry.name) {
-            if let Some(acl) = &svcs.acl {
-                let svc_prep =
-                    build_attached_service_prep("ACL", acl, None, options, file_enc_ctx.as_ref())?;
-                writer.write_attached_service(&svc_prep)?;
+            };
+            let mut enc_data = None;
+            let mut final_crc = real_crc;
+            let mut final_hash = real_blake;
+            let mut packed = packed;
+            if let Some(ctx) = &file_enc_ctx {
+                let iv_vec = random_bytes(16)?;
+                let mut iv = [0u8; 16];
+                iv.copy_from_slice(&iv_vec);
+                let mut padded = match packed {
+                    Cow::Borrowed(bytes) => bytes.to_vec(),
+                    Cow::Owned(bytes) => bytes,
+                };
+                let rem = padded.len() % 16;
+                if rem != 0 {
+                    padded.resize(padded.len() + 16 - rem, 0);
+                }
+                packed = Cow::Owned(cbc_encrypt(&ctx.keys.key, &iv, &padded)?);
+                final_crc = ctx.keys.tweak_crc32(real_crc);
+                if let Some(h) = real_blake {
+                    final_hash = Some(ctx.keys.tweak_hash(&h));
+                }
+                enc_data = Some(FileEncData {
+                    salt: ctx.salt,
+                    iv,
+                    check: ctx.check,
+                    keys: ctx.keys.clone(),
+                    kdf_count: ctx.kdf_count,
+                });
             }
-            for (stream_name, stream_data) in &svcs.streams {
-                validate_stream_name(stream_name)?;
-                let svc_prep = build_attached_service_prep(
-                    "STM",
-                    stream_data,
-                    Some(stream_name),
-                    options,
-                    file_enc_ctx.as_ref(),
-                )?;
-                writer.write_attached_service(&svc_prep)?;
+            let (metadata_extra, has_time_extra) = build_entry_metadata_extras(entry, options);
+            let prep = PreparedFile {
+                name: entry.name.clone(),
+                data_len: data.len() as u64,
+                packed,
+                compression_raw,
+                mtime: if options.metadata.store_mtime {
+                    entry.mtime
+                } else {
+                    None
+                },
+                mode: entry.mode,
+                enc: enc_data,
+                hash_blake: options.hash_blake2sp,
+                final_crc,
+                final_hash,
+                metadata_extra,
+                has_time_extra,
+                header_type: 2,
+                common_flags: 0,
+            };
+            writer.write_file(&prep)?;
+            if let Some(svcs) = attached_services_for(options, &entry.name) {
+                if let Some(acl) = &svcs.acl {
+                    let svc_prep =
+                        build_attached_service_prep("ACL", acl, None, options, file_enc_ctx.as_ref())?;
+                    writer.write_attached_service(&svc_prep)?;
+                }
+                for (stream_name, stream_data) in &svcs.streams {
+                    validate_stream_name(stream_name)?;
+                    let svc_prep = build_attached_service_prep(
+                        "STM",
+                        stream_data,
+                        Some(stream_name),
+                        options,
+                        file_enc_ctx.as_ref(),
+                    )?;
+                    writer.write_attached_service(&svc_prep)?;
+                }
+            }
+            report.files += 1;
+            done_bytes = done_bytes.saturating_add(data.len() as u64);
+            if let Some(cb) = &options.progress {
+                cb.report(done_bytes, total_bytes.max(done_bytes));
             }
         }
-        report.files += 1;
-        done_bytes = done_bytes.saturating_add(data.len() as u64);
-        if let Some(cb) = &options.progress {
-            cb.report(done_bytes, total_bytes.max(done_bytes));
-        }
+
     }
 
     for entry in &symlinks {
@@ -2076,29 +2402,40 @@ pub fn create_archive(
         report.directories += 1;
     }
 
-    let volumes = writer.finish()?;
+    let volume_temps = writer.finish()?;
     let mut archive_paths = Vec::new();
     let mut bytes_written = 0u64;
-    if volumes.len() == 1 {
-        fs::write(&archive_path, &volumes[0])?;
-        bytes_written += volumes[0].len() as u64;
+    if volume_temps.len() == 1 {
+        let temp = &volume_temps[0];
+        if archive_path.exists() && !archive_path.is_dir() {
+            let _ = fs::remove_file(&archive_path);
+        }
+        fs::rename(temp, &archive_path)?;
+        bytes_written += fs::metadata(&archive_path)?.len();
         archive_paths.push(archive_path.clone());
     } else {
         let (dir, base) = split_archive_base(&archive_path);
-        let width = volumes.len().to_string().len();
-        for (i, vol) in volumes.iter().enumerate() {
+        let width = volume_temps.len().to_string().len();
+        for (i, temp) in volume_temps.iter().enumerate() {
             let name = format!("{}.part{:0width$}.rar", base, i + 1, width = width);
             let p = dir.join(name);
-            fs::write(&p, vol)?;
-            bytes_written += vol.len() as u64;
+            if p.exists() && !p.is_dir() {
+                let _ = fs::remove_file(&p);
+            }
+            fs::rename(temp, &p)?;
+            bytes_written += fs::metadata(&p)?.len();
             archive_paths.push(p);
         }
     }
     let mut rev_paths = Vec::new();
     if options.recovery_volumes > 0 {
-        let revs = rr::build_rev_files(&volumes, options.recovery_volumes)?;
+        let mut volume_bytes = Vec::with_capacity(archive_paths.len());
+        for p in &archive_paths {
+            volume_bytes.push(fs::read(p)?);
+        }
+        let revs = rr::build_rev_files(&volume_bytes, options.recovery_volumes)?;
         let (dir, base) = split_archive_base(&archive_path);
-        let width = volumes.len().to_string().len();
+        let width = volume_bytes.len().to_string().len();
         for (i, rev) in revs.iter().enumerate() {
             let name = format!("{}.part{:0width$}.rev", base, i + 1, width = width);
             let p = dir.join(name);

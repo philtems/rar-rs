@@ -5,6 +5,7 @@
 //! volumes and RAR3-style AES-128 encryption. Compression, solid archives,
 //! RR4 and `.rev` are added by later milestones.
 
+use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -625,13 +626,11 @@ fn write_regular_entry(
     file_salt: Option<[u8; 8]>,
     unp_ver: u8,
     entry: &InputEntry,
+    data: &[u8],
     solid_continue: bool,
     progress_base: u64,
     progress_total: u64,
 ) -> Result<()> {
-    let EntryKind::File { data } = &entry.kind else {
-        unreachable!()
-    };
     let ftime = unix_to_dos_time(entry.mtime.unwrap_or(0));
     let solid_archive = options.solid && options.method != 0;
     let progress_cb = options.progress.as_ref();
@@ -641,32 +640,33 @@ fn write_regular_entry(
             cb.report(current, progress_total.max(current));
         }
     };
-    let (packed, method_byte, header_solid) = if data.is_empty() || options.method == 0 {
-        (data.clone(), 0x30u8, false)
-    } else if solid_archive {
-        let compressed = encoder.encode_with_filters_progress(
-            data,
-            solid_continue,
-            &options.filters,
-            Some(&report_partial),
-        )?;
-        (compressed, 0x30 + options.method, solid_continue)
-    } else {
-        let compressed = encoder.encode_with_filters_progress(
-            data,
-            false,
-            &options.filters,
-            Some(&report_partial),
-        )?;
-        if compressed.len() < data.len() {
-            (compressed, 0x30 + options.method, false)
+    let (packed, method_byte, header_solid): (Cow<'_, [u8]>, u8, bool) =
+        if data.is_empty() || options.method == 0 {
+            (Cow::Borrowed(data), 0x30u8, false)
+        } else if solid_archive {
+            let compressed = encoder.encode_with_filters_progress(
+                data,
+                solid_continue,
+                &options.filters,
+                Some(&report_partial),
+            )?;
+            (Cow::Owned(compressed), 0x30 + options.method, solid_continue)
         } else {
-            (data.clone(), 0x30, false)
-        }
-    };
+            let compressed = encoder.encode_with_filters_progress(
+                data,
+                false,
+                &options.filters,
+                Some(&report_partial),
+            )?;
+            if compressed.len() < data.len() {
+                (Cow::Owned(compressed), 0x30 + options.method, false)
+            } else {
+                (Cow::Borrowed(data), 0x30, false)
+            }
+        };
     let crc = crc32(data);
-    let stream = if let Some(keys) = file_keys {
-        encrypt_data(&packed, keys)?
+    let stream: Cow<'_, [u8]> = if let Some(keys) = file_keys {
+        Cow::Owned(encrypt_data(packed.as_ref(), keys)?)
     } else {
         packed
     };
@@ -680,7 +680,7 @@ fn write_regular_entry(
         solid: header_solid,
         salt: file_salt,
     };
-    writer.write_stored(&meta, &stream, crc)
+    writer.write_stored(&meta, stream.as_ref(), crc)
 }
 
 fn write_symlink_entry(
@@ -812,7 +812,7 @@ pub fn create_archive_rar4(
     let total_bytes: u64 = entries
         .iter()
         .map(|entry| match &entry.kind {
-            EntryKind::File { data } => data.len() as u64,
+            EntryKind::File { .. } => entry.size,
             _ => 0,
         })
         .fold(0u64, u64::saturating_add);
@@ -885,10 +885,8 @@ pub fn create_archive_rar4(
         let mut solid_groups = 0usize;
         let mut crossed_volume = false;
         for entry in &regular {
-            let data = match &entry.kind {
-                EntryKind::File { data } => data,
-                _ => unreachable!(),
-            };
+            let file_data = entry.read_file_data()?;
+            let data = file_data.as_slice();
             if options.solid_reset_per_volume && crossed_volume && solid_state_active {
                 solid_state_active = false;
                 group_files = 0;
@@ -925,6 +923,7 @@ pub fn create_archive_rar4(
                 file_salt,
                 unp_ver,
                 entry,
+                data,
                 solid_continue,
                 done_bytes,
                 total_bytes,
@@ -973,7 +972,9 @@ pub fn create_archive_rar4(
                     writer.write_dir(entry, ftime, unp_ver)?;
                     report.directories += 1;
                 }
-                EntryKind::File { data } => {
+                EntryKind::File { .. } => {
+                    let file_data = entry.read_file_data()?;
+                    let data = file_data.as_slice();
                     write_regular_entry(
                         &mut writer,
                         &mut encoder,
@@ -982,6 +983,7 @@ pub fn create_archive_rar4(
                         file_salt,
                         unp_ver,
                         entry,
+                        data,
                         false,
                         done_bytes,
                         total_bytes,

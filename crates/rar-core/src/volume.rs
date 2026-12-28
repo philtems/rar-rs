@@ -1,8 +1,8 @@
 //! Multi-volume RAR5/RAR7 archive sets (`name.part1.rar`, `part2.rar`, ...).
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::Cursor;
+use std::fs::{self, File};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::archive::Rar5Archive;
@@ -31,7 +31,7 @@ impl Rar5VolumeSet {
         }
         let mut out = Vec::with_capacity(volumes.len());
         for data in volumes {
-            let archive = Rar5Archive::open_with_password(Cursor::new(data.clone()), password)?;
+            let archive = Rar5Archive::open_with_password(Cursor::new(data.as_slice()), password)?;
             out.push(Volume {
                 path: None,
                 data,
@@ -76,11 +76,11 @@ impl Rar5VolumeSet {
                 let data = if let Some(bytes) = replacements.remove(&j) {
                     bytes
                 } else {
-                    existing[j].clone().ok_or_else(|| {
+                    existing[j].take().ok_or_else(|| {
                         RarError::RecoveryFailed(format!("missing volume {}", j + 1))
                     })?
                 };
-                let archive = Rar5Archive::open_with_password(Cursor::new(data.clone()), password)?;
+                let archive = Rar5Archive::open_with_password(Cursor::new(data.as_slice()), password)?;
                 volumes.push(Volume {
                     path: Some(p.clone()),
                     data,
@@ -92,11 +92,14 @@ impl Rar5VolumeSet {
         let paths = discover_volume_paths(path)?;
         let mut volumes = Vec::with_capacity(paths.len());
         for p in paths {
-            let data = fs::read(&p)?;
-            let archive = Rar5Archive::open_with_password(Cursor::new(data.clone()), password)?;
+            // Lecteur fichier paresseux : les en-têtes sont lus par seek sans
+            // charger tout le volume en mémoire. `data` reste vide sauf pour
+            // les volumes reconstruits en mémoire via les .rev.
+            let file = File::open(&p)?;
+            let archive = Rar5Archive::open_with_password(file, password)?;
             volumes.push(Volume {
                 path: Some(p),
-                data,
+                data: Vec::new(),
                 archive,
             });
         }
@@ -112,13 +115,39 @@ impl Rar5VolumeSet {
     }
 
     pub fn extract(&self, destination: &Path, options: &ExtractOptions) -> Result<ExtractReport> {
-        let mut cursors: Vec<Cursor<&[u8]>> = self
-            .volumes
-            .iter()
-            .map(|v| Cursor::new(v.data.as_slice()))
+        enum VolumeReader<'a> {
+            Mem(Cursor<&'a [u8]>),
+            File(File),
+        }
+        impl Read for VolumeReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self {
+                    VolumeReader::Mem(c) => c.read(buf),
+                    VolumeReader::File(f) => f.read(buf),
+                }
+            }
+        }
+        impl Seek for VolumeReader<'_> {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                match self {
+                    VolumeReader::Mem(c) => c.seek(pos),
+                    VolumeReader::File(f) => f.seek(pos),
+                }
+            }
+        }
+        let mut readers: Vec<VolumeReader<'_>> = Vec::with_capacity(self.volumes.len());
+        for v in &self.volumes {
+            if !v.data.is_empty() || v.path.is_none() {
+                readers.push(VolumeReader::Mem(Cursor::new(v.data.as_slice())));
+            } else {
+                let p = v.path.as_ref().unwrap();
+                readers.push(VolumeReader::File(File::open(p)?));
+            }
+        }
+        let mut refs: Vec<&mut dyn ReadSeek> = readers
+            .iter_mut()
+            .map(|r| r as &mut dyn ReadSeek)
             .collect();
-        let mut refs: Vec<&mut dyn ReadSeek> =
-            cursors.iter_mut().map(|c| c as &mut dyn ReadSeek).collect();
         let archives: Vec<&Rar5Archive> = self.volumes.iter().map(|v| &v.archive).collect();
         extract_core(&mut refs, &archives, destination, options)
     }

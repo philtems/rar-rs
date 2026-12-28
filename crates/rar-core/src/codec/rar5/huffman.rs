@@ -8,14 +8,16 @@ pub const LDC: usize = 16;
 pub const RC: usize = 44;
 pub const MAX_CODE_LEN: usize = 15;
 pub const BC_SYMBOLS: usize = 20;
+const FAST_BITS: usize = 10;
 
-/// Canonical Huffman decoder (lengths 0..=15).
+/// Canonical Huffman decoder (lengths 0..=15) with a fast lookup table.
 #[derive(Debug, Clone)]
 pub struct HuffmanCode {
     count: [u16; MAX_CODE_LEN + 1],
     first: [u32; MAX_CODE_LEN + 1],
     start: [u32; MAX_CODE_LEN + 1],
     symbols: Vec<u16>,
+    fast: Vec<u32>,
     max_len: usize,
 }
 
@@ -60,19 +62,56 @@ impl HuffmanCode {
                 }
             }
         }
+        let mut fast = vec![0u32; 1usize << FAST_BITS];
+        let max_fast = FAST_BITS.min(max_len);
+        for len in 1..=max_fast {
+            let cnt = count[len] as usize;
+            let start_idx = start[len] as usize;
+            let first_code = first[len] as usize;
+            let shift = FAST_BITS - len;
+            let fill = 1usize << shift;
+            for j in 0..cnt {
+                let sym = symbols[start_idx + j];
+                let entry = ((len as u32) << 16) | sym as u32;
+                let base = (first_code + j) << shift;
+                fast[base..base + fill].fill(entry);
+            }
+        }
         Ok(Self {
             count,
             first,
             start,
             symbols,
+            fast,
             max_len,
         })
     }
 
+    #[inline(always)]
     pub fn decode(&self, r: &mut BitReader<'_>) -> Result<u16> {
         if self.symbols.is_empty() {
             return Err(RarError::InvalidStream("empty Huffman code"));
         }
+        let remaining = r.remaining_bits();
+        if remaining == 0 {
+            return Err(RarError::Truncated("bitstream"));
+        }
+        let peek = r.peek_bits(FAST_BITS as u32) as usize;
+        let entry = self.fast[peek];
+        if entry != 0 {
+            let len = (entry >> 16) as usize;
+            if len > remaining {
+                return Err(RarError::Truncated("bitstream"));
+            }
+            r.consume_bits(len as u32);
+            return Ok(entry as u16);
+        }
+        self.decode_slow(r)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode_slow(&self, r: &mut BitReader<'_>) -> Result<u16> {
         let mut code: u32 = 0;
         for len in 1..=self.max_len {
             code = (code << 1) | r.read_bit()?;

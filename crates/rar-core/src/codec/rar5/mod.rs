@@ -7,6 +7,8 @@
 pub mod filter;
 pub mod huffman;
 
+use std::collections::VecDeque;
+
 use crate::codec::bitstream::BitReader;
 use crate::error::{RarError, Result};
 use crate::format::types::AlgorithmVersion;
@@ -19,6 +21,126 @@ fn alloc_window(size: usize) -> Result<Vec<u8>> {
         .map_err(|_| RarError::LimitExceeded("dictionary window allocation"))?;
     v.resize(size, 0);
     Ok(v)
+}
+
+struct StreamOut<F: FnMut(&[u8]) -> Result<()>> {
+    emit: F,
+    produced: u64,
+    buf_start: u64,
+    buf: Vec<u8>,
+    filters: VecDeque<FilterRecord>,
+    filters_applied: usize,
+}
+
+impl<F: FnMut(&[u8]) -> Result<()>> StreamOut<F> {
+    fn new(emit: F) -> Self {
+        Self {
+            emit,
+            produced: 0,
+            buf_start: 0,
+            buf: Vec::new(),
+            filters: VecDeque::new(),
+            filters_applied: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn push_byte(&mut self, b: u8) -> Result<()> {
+        self.buf.push(b);
+        self.produced += 1;
+        if self.buf.len() >= 64 * 1024 {
+            self.drain(false)?;
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn push_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.buf.extend_from_slice(bytes);
+        self.produced += bytes.len() as u64;
+        if self.buf.len() >= 64 * 1024 {
+            self.drain(false)?;
+        }
+        Ok(())
+    }
+
+    fn add_filter(&mut self, rec: FilterRecord) -> Result<()> {
+        if rec.length == 0 {
+            return Ok(());
+        }
+        if rec.start < self.buf_start {
+            return Err(RarError::InvalidStream("filter starts before buffered output"));
+        }
+        self.filters.push_back(rec);
+        self.drain(false)?;
+        Ok(())
+    }
+
+    fn drain(&mut self, force: bool) -> Result<()> {
+        loop {
+            if let Some(front) = self.filters.front().copied() {
+                if self.buf_start < front.start {
+                    let to_boundary = (front.start - self.buf_start) as usize;
+                    let take = to_boundary.min(self.buf.len());
+                    if take > 0 {
+                        (self.emit)(&self.buf[..take])?;
+                        self.buf.drain(..take);
+                        self.buf_start += take as u64;
+                    }
+                    if self.buf_start < front.start {
+                        return Ok(());
+                    }
+                }
+                if self.buf_start == front.start {
+                    let end = front
+                        .start
+                        .checked_add(front.length)
+                        .ok_or(RarError::InvalidStream("filter range overflow"))?;
+                    if self.produced >= end {
+                        let len = front.length as usize;
+                        if self.buf.len() < len {
+                            return Err(RarError::InvalidStream(
+                                "filter range exceeds unpacked data",
+                            ));
+                        }
+                        let rec = self.filters.pop_front().unwrap();
+                        apply_filter(
+                            &mut self.buf[..len],
+                            rec.start,
+                            rec.kind,
+                            rec.channels,
+                        );
+                        self.filters_applied += 1;
+                        continue;
+                    }
+                    return Ok(());
+                }
+                return Err(RarError::InvalidStream(
+                    "filter starts before available output",
+                ));
+            } else {
+                if !self.buf.is_empty() && (force || self.buf.len() >= 64 * 1024) {
+                    (self.emit)(&self.buf)?;
+                    self.buf.clear();
+                    self.buf_start = self.produced;
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    fn finish(mut self) -> Result<usize> {
+        self.drain(true)?;
+        if self.filters.front().is_some() {
+            return Err(RarError::InvalidStream(
+                "filter range exceeds unpacked data",
+            ));
+        }
+        Ok(self.filters_applied)
+    }
 }
 
 /// Stateful RAR5/RAR7 unpacker. One instance can decode a whole archive or a
@@ -185,6 +307,42 @@ impl Rar5Unpacker {
         dictionary_size: u64,
         progress: Option<&dyn Fn(u64)>,
     ) -> Result<(Vec<u8>, DecodeStats)> {
+        let mut out = Vec::new();
+        if let Some(expected) = unpacked_size {
+            if expected <= 16 * 1024 * 1024 {
+                out.try_reserve_exact(expected as usize)
+                    .map_err(|_| RarError::LimitExceeded("output allocation"))?;
+            }
+        }
+        let stats = self.decode_file_with_stats_to(
+            packed,
+            unpacked_size,
+            solid,
+            algorithm,
+            dictionary_size,
+            progress,
+            |chunk| {
+                out.extend_from_slice(chunk);
+                Ok(())
+            },
+        )?;
+        Ok((out, stats))
+    }
+
+    /// Decode one file and emit final (post-filter) bytes to a sink.
+    pub(crate) fn decode_file_with_stats_to<F>(
+        &mut self,
+        packed: &[u8],
+        unpacked_size: Option<u64>,
+        solid: bool,
+        algorithm: AlgorithmVersion,
+        dictionary_size: u64,
+        progress: Option<&dyn Fn(u64)>,
+        emit: F,
+    ) -> Result<DecodeStats>
+    where
+        F: FnMut(&[u8]) -> Result<()>,
+    {
         let dc_symbols = match algorithm {
             AlgorithmVersion::Unpack50 => 64usize,
             AlgorithmVersion::Unpack70 => 80usize,
@@ -197,15 +355,8 @@ impl Rar5Unpacker {
             self.reset_window(dictionary_size)?;
         }
 
-        let mut out = Vec::new();
-        if let Some(expected) = unpacked_size {
-            if expected <= 16 * 1024 * 1024 {
-                out.try_reserve_exact(expected as usize)
-                    .map_err(|_| RarError::LimitExceeded("output allocation"))?;
-            }
-        }
+        let mut out = StreamOut::new(emit);
         let mut stats = DecodeStats::default();
-        let mut filters: Vec<FilterRecord> = Vec::new();
         let dict_size = self.window.len();
         if dict_size == 0 {
             return Err(RarError::InvalidHeader("zero dictionary size"));
@@ -217,7 +368,7 @@ impl Rar5Unpacker {
 
         while pos < packed.len() && !output_done {
             if let Some(expected) = unpacked_size {
-                if out.len() as u64 >= expected {
+                if out.produced >= expected {
                     break;
                 }
             }
@@ -272,17 +423,18 @@ impl Rar5Unpacker {
             if self.tables.is_none() {
                 return Err(RarError::InvalidStream("missing Huffman tables"));
             }
+            let tables = self.tables.as_ref().unwrap();
 
             loop {
                 if let Some(cb) = progress {
-                    let produced = out.len() as u64;
+                    let produced = out.produced;
                     if produced >= last_progress.saturating_add(65_536) {
                         last_progress = produced;
                         cb(produced);
                     }
                 }
                 if let Some(expected) = unpacked_size {
-                    if out.len() as u64 >= expected {
+                    if out.produced >= expected {
                         output_done = true;
                         break;
                     }
@@ -290,30 +442,27 @@ impl Rar5Unpacker {
                 if br.remaining_bits() == 0 {
                     break;
                 }
-                let sym = {
-                    let tables = self.tables.as_ref().unwrap();
-                    tables.nc.decode(&mut br)?
-                };
+                let sym = tables.nc.decode(&mut br)?;
                 if sym < 256 {
                     stats.literals += 1;
                     let b = sym as u8;
-                    // Write to window.
                     let p = self.pos;
                     self.window[p] = b;
                     self.pos = if p + 1 == dict_size { 0 } else { p + 1 };
                     if self.available < dict_size {
                         self.available += 1;
                     }
-                    if expected_allows(&out, unpacked_size) {
-                        out.push(b);
+                    if expected_allows(out.produced, unpacked_size) {
+                        out.push_byte(b)?;
                     }
                     continue;
                 }
                 match sym {
                     256 => {
-                        let rec = read_filter_record(&mut br, out.len() as u64)?;
+                        let rec = read_filter_record(&mut br, out.produced)?;
                         if rec.length > 0 {
-                            filters.push(rec);
+                            out.add_filter(rec)?;
+                            stats.filters += 1;
                         }
                     }
                     257 => {
@@ -344,10 +493,7 @@ impl Rar5Unpacker {
                             self.rep[i] = self.rep[i - 1];
                         }
                         self.rep[0] = dist;
-                        let slot = {
-                            let tables = self.tables.as_ref().unwrap();
-                            tables.rc.decode(&mut br)?
-                        };
+                        let slot = tables.rc.decode(&mut br)?;
                         let len = decode_length_slot(slot as u32, &mut br)?;
                         self.last_len = len;
                         if len > 0 {
@@ -370,12 +516,8 @@ impl Rar5Unpacker {
                     262..=305 => {
                         let slot = (sym - 262) as u32;
                         let mut len = decode_length_slot(slot, &mut br)?;
-                        let (dist, d) = {
-                            let tables = self.tables.as_ref().unwrap();
-                            let d = tables.dc.decode(&mut br)?;
-                            let dist = decode_distance(d as u64, &tables.ldc, &mut br)?;
-                            (dist, d)
-                        };
+                        let d = tables.dc.decode(&mut br)?;
+                        let dist = decode_distance(d as u64, &tables.ldc, &mut br)?;
                         if d >= 4 {
                             if dist > 262_144 {
                                 len += 3;
@@ -421,7 +563,7 @@ impl Rar5Unpacker {
         }
 
         if let Some(expected) = unpacked_size {
-            if out.len() as u64 != expected {
+            if out.produced != expected {
                 return Err(RarError::InvalidStream(
                     "unpacked size does not match header",
                 ));
@@ -430,49 +572,29 @@ impl Rar5Unpacker {
             return Err(RarError::InvalidStream("stream ended without last block"));
         }
 
-        for rec in &filters {
-            apply_filter_record(&mut out, rec)?;
-            stats.filters += 1;
-        }
         if let Some(cb) = progress {
-            let produced = out.len() as u64;
+            let produced = out.produced;
             if produced != last_progress {
                 cb(produced);
             }
         }
+        let applied = out.finish()?;
+        if applied != stats.filters {
+            return Err(RarError::InvalidStream("filter count mismatch"));
+        }
 
-        Ok((out, stats))
-    }
-}
+        Ok(stats)
+    }}
 
-#[inline]
-fn expected_allows(out: &[u8], expected: Option<u64>) -> bool {
+#[inline(always)]
+fn expected_allows(produced: u64, expected: Option<u64>) -> bool {
     match expected {
-        Some(limit) => (out.len() as u64) < limit,
+        Some(limit) => produced < limit,
         None => true,
     }
 }
 
-fn apply_filter_record(out: &mut [u8], rec: &FilterRecord) -> Result<()> {
-    if rec.length == 0 {
-        return Ok(());
-    }
-    let start = usize::try_from(rec.start)
-        .map_err(|_| RarError::InvalidStream("filter offset overflow"))?;
-    let length = usize::try_from(rec.length)
-        .map_err(|_| RarError::InvalidStream("filter length overflow"))?;
-    let end = start
-        .checked_add(length)
-        .ok_or(RarError::InvalidStream("filter range overflow"))?;
-    if end > out.len() {
-        return Err(RarError::InvalidStream(
-            "filter range exceeds unpacked data",
-        ));
-    }
-    apply_filter(&mut out[start..end], rec.start, rec.kind, rec.channels);
-    Ok(())
-}
-
+#[inline(always)]
 fn decode_length_slot(slot: u32, r: &mut BitReader<'_>) -> Result<u64> {
     if slot < 8 {
         Ok((slot as u64) + 2)
@@ -484,6 +606,7 @@ fn decode_length_slot(slot: u32, r: &mut BitReader<'_>) -> Result<u64> {
     }
 }
 
+#[inline(always)]
 fn decode_distance(d: u64, ldc: &huffman::HuffmanCode, r: &mut BitReader<'_>) -> Result<u64> {
     if d < 4 {
         return Ok(1 + d);
@@ -501,14 +624,14 @@ fn decode_distance(d: u64, ldc: &huffman::HuffmanCode, r: &mut BitReader<'_>) ->
 }
 
 #[allow(clippy::too_many_arguments)]
-fn copy_match(
+fn copy_match<F: FnMut(&[u8]) -> Result<()>>(
     window: &mut [u8],
     pos: &mut usize,
     available: &mut usize,
     dict_size: usize,
     dist: u64,
     len: u64,
-    out: &mut Vec<u8>,
+    out: &mut StreamOut<F>,
     expected: Option<u64>,
 ) -> Result<()> {
     if dist == 0 || dist > dict_size as u64 {
@@ -520,21 +643,72 @@ fn copy_match(
         }
     }
     let valid = dist <= *available as u64;
-    let dist_mod = (dist as usize) % dict_size;
-    let mut src = (*pos + dict_size - dist_mod) % dict_size;
-    for _ in 0..len {
-        let b = if valid { window[src] } else { 0 };
-        let p = *pos;
-        window[p] = b;
-        src = if src + 1 == dict_size { 0 } else { src + 1 };
-        *pos = if p + 1 == dict_size { 0 } else { p + 1 };
-        if *available < dict_size {
-            *available += 1;
+    let emit_limit = match expected {
+        Some(e) => e.saturating_sub(out.produced),
+        None => u64::MAX,
+    };
+    let mut to_emit = emit_limit.min(len);
+    let mut remaining = len;
+    let mut tmp = [0u8; 4096];
+    if dict_size.is_power_of_two() {
+        let mask = dict_size - 1;
+        let mut src = (*pos + dict_size - ((dist as usize) & mask)) & mask;
+        while remaining > 0 {
+            let chunk = remaining.min(tmp.len() as u64) as usize;
+            let n_emit = to_emit.min(chunk as u64) as usize;
+            if valid {
+                for i in 0..chunk {
+                    let b = window[src];
+                    let p = *pos;
+                    window[p] = b;
+                    src = (src + 1) & mask;
+                    *pos = (p + 1) & mask;
+                    if i < n_emit {
+                        tmp[i] = b;
+                    }
+                }
+            } else {
+                for i in 0..chunk {
+                    let p = *pos;
+                    window[p] = 0;
+                    src = (src + 1) & mask;
+                    *pos = (p + 1) & mask;
+                    if i < n_emit {
+                        tmp[i] = 0;
+                    }
+                }
+            }
+            if n_emit > 0 {
+                out.push_bytes(&tmp[..n_emit])?;
+                to_emit -= n_emit as u64;
+            }
+            remaining -= chunk as u64;
         }
-        if expected_allows(out, expected) {
-            out.push(b);
+    } else {
+        let dist_mod = (dist as usize) % dict_size;
+        let mut src = (*pos + dict_size - dist_mod) % dict_size;
+        while remaining > 0 {
+            let chunk = remaining.min(tmp.len() as u64) as usize;
+            let n_emit = to_emit.min(chunk as u64) as usize;
+            for i in 0..chunk {
+                let b = if valid { window[src] } else { 0 };
+                let p = *pos;
+                window[p] = b;
+                src = if src + 1 == dict_size { 0 } else { src + 1 };
+                *pos = if p + 1 == dict_size { 0 } else { p + 1 };
+                if i < n_emit {
+                    tmp[i] = b;
+                }
+            }
+            if n_emit > 0 {
+                out.push_bytes(&tmp[..n_emit])?;
+                to_emit -= n_emit as u64;
+            }
+            remaining -= chunk as u64;
         }
     }
+    let add = len.min(dict_size as u64) as usize;
+    *available = (*available).saturating_add(add).min(dict_size);
     Ok(())
 }
 
@@ -605,32 +779,48 @@ mod tests {
             pos = (pos + 1) % 8;
             available += 1;
         }
-        let mut out = b"ab".to_vec();
-        copy_match(
-            &mut window,
-            &mut pos,
-            &mut available,
-            8,
-            2,
-            5,
-            &mut out,
-            None,
-        )
-        .unwrap();
-        assert_eq!(&out, b"abababa");
+        let mut collected = Vec::new();
+        {
+            let mut out = StreamOut::new(|chunk| {
+                collected.extend_from_slice(chunk);
+                Ok(())
+            });
+            out.push_byte(b'a').unwrap();
+            out.push_byte(b'b').unwrap();
+            copy_match(
+                &mut window,
+                &mut pos,
+                &mut available,
+                8,
+                2,
+                5,
+                &mut out,
+                None,
+            )
+            .unwrap();
+            out.finish().unwrap();
+        }
+        assert_eq!(&collected, b"abababa");
         // Match beyond history (distance 8, only 7 bytes available) emits zeros.
         let mut out2 = Vec::new();
-        copy_match(
-            &mut window,
-            &mut pos,
-            &mut available,
-            8,
-            8,
-            3,
-            &mut out2,
-            None,
-        )
-        .unwrap();
+        {
+            let mut out = StreamOut::new(|chunk| {
+                out2.extend_from_slice(chunk);
+                Ok(())
+            });
+            copy_match(
+                &mut window,
+                &mut pos,
+                &mut available,
+                8,
+                8,
+                3,
+                &mut out,
+                None,
+            )
+            .unwrap();
+            out.finish().unwrap();
+        }
         assert_eq!(out2, [0u8, 0, 0]);
     }
 

@@ -1467,3 +1467,46 @@ fn write_solid_stores_incompressible_files_without_breaking_state() {
     );
     assert_eq!(fs::read(out_path(&dest2, root, "c.txt")).unwrap(), semi);
 }
+
+#[test]
+fn parallel_non_solid_matches_sequential_output() {
+    let tmp = TempDir::new("parallel");
+    let root = tmp.path();
+    make_tree(root);
+    fs::write(
+        root.join("src/more.txt"),
+        "parallel worker file\n".repeat(2000),
+    )
+    .unwrap();
+    fs::write(root.join("src/sub/c.bin"), vec![0x5Au8; 4096]).unwrap();
+    let inputs = vec![root.join("src")];
+    for method in [0u8, 3, 5] {
+        let seq = root.join(format!("seq-m{method}.rar"));
+        let par = root.join(format!("par-m{method}.rar"));
+        let seq_report = create_archive(
+            &seq,
+            &inputs,
+            &WriteOptions {
+                method,
+                threads: 1,
+                ..WriteOptions::default()
+            },
+        )
+        .unwrap();
+        let par_report = create_archive(
+            &par,
+            &inputs,
+            &WriteOptions {
+                method,
+                threads: 4,
+                ..WriteOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(seq_report.files, par_report.files);
+        assert_eq!(fs::read(&seq).unwrap(), fs::read(&par).unwrap());
+        let dest = root.join(format!("out-m{method}"));
+        let report = extract_with_password(&par, &dest, None).unwrap();
+        assert_eq!(report.files, 5);
+    }
+}

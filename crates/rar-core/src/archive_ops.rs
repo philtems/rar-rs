@@ -129,7 +129,7 @@ pub fn lock_archive_with_password(path: &Path, password: Option<&[u8]>) -> Resul
     let mut data = fs::read(path)?;
     match detect_signature(&data) {
         ArchiveKind::Rar5 => {
-            let ar = Rar5Archive::open_with_password(Cursor::new(data.clone()), password)?;
+            let ar = Rar5Archive::open_with_password(Cursor::new(data.as_slice()), password)?;
             if ar.has_encrypted_headers && !ar.headers_decrypted {
                 return Err(RarError::PasswordRequired);
             }
@@ -174,7 +174,7 @@ pub fn lock_archive_with_password(path: &Path, password: Option<&[u8]>) -> Resul
             Ok(())
         }
         ArchiveKind::Rar4 => {
-            let ar = Rar4Archive::open(Cursor::new(data.clone()))?;
+            let ar = Rar4Archive::open(Cursor::new(data.as_slice()))?;
             let main = ar
                 .main_header()
                 .ok_or(RarError::InvalidHeader("missing main header"))?;
@@ -190,7 +190,7 @@ pub fn lock_archive_with_password(path: &Path, password: Option<&[u8]>) -> Resul
             Ok(())
         }
         ArchiveKind::Rar13_14 => {
-            let ar = Rar13Archive::open(Cursor::new(data.clone()))?;
+            let ar = Rar13Archive::open(Cursor::new(data.as_slice()))?;
             let off = ar.signature_offset as usize;
             if off + 7 > data.len() {
                 return Err(RarError::Truncated("RAR 1.3 main header"));
@@ -540,7 +540,7 @@ pub fn add_comment_rar5_with_password(
         return Err(RarError::LimitExceeded("archive comment > 62000 bytes"));
     }
     let data = fs::read(path)?;
-    let ar = Rar5Archive::open_with_password(Cursor::new(data.clone()), password)?;
+    let ar = Rar5Archive::open_with_password(Cursor::new(data.as_slice()), password)?;
     if ar.has_encrypted_headers && !ar.headers_decrypted {
         return Err(RarError::PasswordRequired);
     }
@@ -734,7 +734,7 @@ pub fn ch_update_rar5_with_password(
     password: Option<&[u8]>,
 ) -> Result<usize> {
     let data = fs::read(path)?;
-    let ar = Rar5Archive::open_with_password(Cursor::new(data.clone()), password)?;
+    let ar = Rar5Archive::open_with_password(Cursor::new(data.as_slice()), password)?;
     if ar.has_encrypted_headers && !ar.headers_decrypted {
         return Err(RarError::PasswordRequired);
     }
@@ -954,7 +954,7 @@ pub fn add_comment_rar4_with_password(
         return Err(RarError::LimitExceeded("archive comment > 62000 bytes"));
     }
     let mut data = fs::read(path)?;
-    let ar = Rar4Archive::open_with_password(Cursor::new(data.clone()), password)?;
+    let ar = Rar4Archive::open_with_password(Cursor::new(data.as_slice()), password)?;
     if ar.has_encrypted_headers && !ar.headers_decrypted {
         return Err(RarError::PasswordRequired);
     }
@@ -1007,12 +1007,12 @@ pub fn read_archive_comment(path: &Path, password: Option<&[u8]>) -> Result<Opti
     let data = fs::read(path)?;
     match detect_signature(&data) {
         ArchiveKind::Rar5 => {
-            let ar = Rar5Archive::open_with_password(Cursor::new(data.clone()), password)?;
+            let ar = Rar5Archive::open_with_password(Cursor::new(data.as_slice()), password)?;
             let mut cur = Cursor::new(data);
             ar.comment_with_password(&mut cur, password)
         }
         ArchiveKind::Rar4 => {
-            let ar = Rar4Archive::open_with_password(Cursor::new(data.clone()), password)?;
+            let ar = Rar4Archive::open_with_password(Cursor::new(data.as_slice()), password)?;
             let Some(cmt) = ar
                 .services()
                 .find(|h| h.service_header().is_some_and(|s| s.name == "CMT"))
@@ -1103,7 +1103,7 @@ pub fn update_recovery_record_rar4(
         if detect_signature(&data) != ArchiveKind::Rar4 {
             return Err(RarError::UnsupportedFormat("not a RAR4 archive"));
         }
-        let ar = Rar4Archive::open_with_password(Cursor::new(data.clone()), password)?;
+        let ar = Rar4Archive::open_with_password(Cursor::new(data.as_slice()), password)?;
         if ar.has_encrypted_headers && !ar.headers_decrypted {
             return Err(RarError::PasswordRequired);
         }
@@ -1184,7 +1184,7 @@ pub fn add_recovery_record_rar5_with_password(
         return Err(RarError::InvalidHeader("recovery percent out of range"));
     }
     let data = fs::read(path)?;
-    let ar = Rar5Archive::open_with_password(Cursor::new(data.clone()), password)?;
+    let ar = Rar5Archive::open_with_password(Cursor::new(data.as_slice()), password)?;
     if ar.has_encrypted_headers && !ar.headers_decrypted {
         return Err(RarError::PasswordRequired);
     }
@@ -1234,7 +1234,7 @@ pub fn create_rev_volumes_rar5(path: &Path, rec_count: u16) -> Result<Vec<PathBu
     let mut volumes = Vec::with_capacity(paths.len());
     for p in &paths {
         let data = fs::read(p)?;
-        Rar5Archive::open(Cursor::new(data.clone()))?;
+        Rar5Archive::open(Cursor::new(data.as_slice()))?;
         volumes.push(data);
     }
     let revs = build_rev_files(&volumes, rec_count)?;
@@ -1283,7 +1283,7 @@ pub fn delete_entries_rar4_with_password(
     if detect_signature(&data) != ArchiveKind::Rar4 {
         return Err(RarError::UnsupportedFormat("not a RAR4 archive"));
     }
-    let ar = Rar4Archive::open_with_password(Cursor::new(data.clone()), password)?;
+    let ar = Rar4Archive::open_with_password(Cursor::new(data.as_slice()), password)?;
     if ar.has_encrypted_headers && !ar.headers_decrypted {
         return Err(RarError::PasswordRequired);
     }
@@ -1545,7 +1545,7 @@ pub fn delete_entries_rar5_with_password(
     password: Option<&[u8]>,
 ) -> Result<usize> {
     let data = fs::read(path)?;
-    let ar = Rar5Archive::open_with_password(Cursor::new(data.clone()), password)?;
+    let ar = Rar5Archive::open_with_password(Cursor::new(data.as_slice()), password)?;
     if ar.has_encrypted_headers && !ar.headers_decrypted {
         return Err(RarError::PasswordRequired);
     }

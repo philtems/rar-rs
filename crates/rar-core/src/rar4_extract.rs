@@ -43,7 +43,7 @@ impl Rar4VolumeSet {
         }
         let mut out = Vec::with_capacity(volumes.len());
         for data in volumes {
-            let archive = Rar4Archive::open_with_password(Cursor::new(data.clone()), password)?;
+            let archive = Rar4Archive::open_with_password(Cursor::new(data.as_slice()), password)?;
             out.push(Rar4Volume {
                 path: None,
                 data,
@@ -87,7 +87,7 @@ impl Rar4VolumeSet {
                         RarError::RecoveryFailed(format!("missing RAR4 volume {}", j + 1))
                     })?
                 };
-                let archive = Rar4Archive::open_with_password(Cursor::new(data.clone()), password)?;
+                let archive = Rar4Archive::open_with_password(Cursor::new(data.as_slice()), password)?;
                 volumes.push(Rar4Volume {
                     path: Some(p.clone()),
                     data,
@@ -100,7 +100,7 @@ impl Rar4VolumeSet {
         let mut volumes = Vec::with_capacity(paths.len());
         for p in paths {
             let data = fs::read(&p)?;
-            let archive = Rar4Archive::open_with_password(Cursor::new(data.clone()), password)?;
+            let archive = Rar4Archive::open_with_password(Cursor::new(data.as_slice()), password)?;
             volumes.push(Rar4Volume {
                 path: Some(p),
                 data,
