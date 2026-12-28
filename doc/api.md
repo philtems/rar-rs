@@ -422,6 +422,7 @@ fn create_backup() -> rar_core::Result<()> {
 | --- | --- | --- |
 | `format: ArchiveFormat` | `Rar5` | Target format: `Rar5` or `Rar4` |
 | `method: u8` | `3` | Compression level `0` (store) through `5` (best) |
+| `dictionary_size: Option<u64>` | `None` | Explicit RAR5 dictionary size (128 KiB–2 GiB, rounded up to a power of two); `None` uses method defaults from `default_dictionary_size` |
 | `solid: bool` | `false` | Enable solid compression |
 | `solid_reset_files: Option<usize>` | `None` | Reset solid group after N files |
 | `solid_reset_on_ext_change: bool` | `false` | Reset solid group when extension changes |

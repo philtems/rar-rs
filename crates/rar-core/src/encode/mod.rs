@@ -29,7 +29,7 @@ use crate::format::rar5::vint::write_vint;
 use crate::format::types::RAR5_MAGIC;
 use crate::progress::ProgressCallback;
 
-use lz::{LzEncoder, DICT_POWER};
+use lz::{LzEncoder, MAX_DICT_SIZE, MIN_DICT_SIZE};
 
 /// Archive format created by [`create_archive`] (`-ma4` / `-ma5`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -108,6 +108,10 @@ pub struct WriteOptions {
     pub format: ArchiveFormat,
     /// Compression method 0 (store) .. 5 (maximal).
     pub method: u8,
+    /// Explicit dictionary size in bytes (`-md`), or `None` for the method
+    /// default (128 KiB for `-m0`, up to 64 MiB for `-m5`). Non-power-of-two
+    /// requests are rounded up to the next supported power of two.
+    pub dictionary_size: Option<u64>,
     /// Enable solid archiving (`-s`).
     pub solid: bool,
     /// Reset solid group after N files (`-s=Nf` / `-sN`).
@@ -159,6 +163,7 @@ impl Default for WriteOptions {
         Self {
             format: ArchiveFormat::Rar5,
             method: 3,
+            dictionary_size: None,
             solid: false,
             solid_reset_files: None,
             solid_reset_on_ext_change: false,
@@ -1694,6 +1699,45 @@ fn build_attached_service_prep(
     })
 }
 
+/// Default RAR5 dictionary size for compression method 0..5.
+pub fn default_dictionary_size(method: u8) -> u64 {
+    match method {
+        0 => MIN_DICT_SIZE as u64,
+        1 => 1024 * 1024,
+        2 => 2 * 1024 * 1024,
+        3 => 4 * 1024 * 1024,
+        4 => 16 * 1024 * 1024,
+        _ => 64 * 1024 * 1024,
+    }
+}
+
+/// Resolve the requested/default dictionary size to `(bytes, power)` where
+/// `bytes = 128 KiB << power`, as encoded in RAR5 Compression information.
+fn resolve_dictionary_size(options: &WriteOptions) -> Result<(u64, u64)> {
+    let requested = options
+        .dictionary_size
+        .unwrap_or_else(|| default_dictionary_size(options.method));
+    let min = MIN_DICT_SIZE as u64;
+    let max = MAX_DICT_SIZE as u64;
+    if requested < min {
+        return Err(RarError::UnsupportedFeature(format!(
+            "dictionary size {requested} is below the 128 KiB minimum"
+        )));
+    }
+    if requested > max {
+        return Err(RarError::UnsupportedFeature(format!(
+            "dictionary size {requested} exceeds the encoder maximum of 2 GiB"
+        )));
+    }
+    let mut size = min;
+    let mut power = 0u64;
+    while size < requested {
+        size <<= 1;
+        power += 1;
+    }
+    Ok((size, power))
+}
+
 /// Create a RAR5 archive (and optional volumes / `.rev` files) from `inputs`.
 pub fn create_archive(
     archive_path: &Path,
@@ -1715,6 +1759,8 @@ pub fn create_archive(
             "recovery volumes require multi-volume archive (-v)",
         ));
     }
+    let (dict_size, dict_power) = resolve_dictionary_size(options)?;
+    let store_raw = dict_power << 10;
     let entries = collect_inputs(inputs)?;
     let mut regular: Vec<InputEntry> = Vec::new();
     let mut symlinks: Vec<InputEntry> = Vec::new();
@@ -1813,7 +1859,7 @@ pub fn create_archive(
         main_metadata_extra,
     };
 
-    let mut encoder = LzEncoder::new();
+    let mut encoder = LzEncoder::with_dictionary_and_method(dict_size as u32, options.method);
     let mut solid_state_active = false;
     let mut group_files = 0usize;
     let mut group_bytes = 0u64;
@@ -1875,13 +1921,10 @@ pub fn create_archive(
                 group_bytes = 0;
                 group_ext = None;
             }
-            (Vec::new(), 0u64)
+            (Vec::new(), store_raw)
         } else if solid_archive {
-            if !solid_continue {
-                solid_groups += 1;
-                group_files = 0;
-                group_bytes = 0;
-                group_ext = None;
+            if solid_continue {
+                encoder.begin_undo();
             }
             let packed = encoder.encode_with_filters_progress(
                 data,
@@ -1889,18 +1932,44 @@ pub fn create_archive(
                 &options.filters,
                 Some(&report_partial),
             )?;
-            group_files += 1;
-            group_bytes += data.len() as u64;
-            if group_ext.is_none() {
-                group_ext = Some(extension_of(&entry.name).to_string());
+            if packed.len() >= data.len() {
+                // Incompressible member: store it raw. A stored file has no
+                // compressed stream and therefore must not alter the solid
+                // compression state used by the previous/next compressed file.
+                if solid_continue {
+                    encoder.rollback_undo();
+                    group_files += 1;
+                    group_bytes += data.len() as u64;
+                } else {
+                    solid_state_active = false;
+                    group_files = 0;
+                    group_bytes = 0;
+                    group_ext = None;
+                }
+                let raw = store_raw | if solid_continue { 0x40 } else { 0 };
+                (data.clone(), raw)
+            } else {
+                if solid_continue {
+                    encoder.commit_undo();
+                } else {
+                    solid_groups += 1;
+                    group_files = 0;
+                    group_bytes = 0;
+                    group_ext = None;
+                }
+                group_files += 1;
+                group_bytes += data.len() as u64;
+                if group_ext.is_none() {
+                    group_ext = Some(extension_of(&entry.name).to_string());
+                }
+                solid_state_active = true;
+                let raw = ((options.method as u64) << 7)
+                    | if solid_continue { 0x40 } else { 0 }
+                    | (dict_power << 10);
+                (packed, raw)
             }
-            solid_state_active = true;
-            let raw = ((options.method as u64) << 7)
-                | if solid_continue { 0x40 } else { 0 }
-                | (DICT_POWER << 10);
-            (packed, raw)
         } else if options.method == 0 {
-            (data.clone(), 0u64)
+            (data.clone(), store_raw)
         } else {
             let packed = encoder.encode_with_filters_progress(
                 data,
@@ -1909,10 +1978,10 @@ pub fn create_archive(
                 Some(&report_partial),
             )?;
             if packed.len() < data.len() {
-                let raw = ((options.method as u64) << 7) | (DICT_POWER << 10);
+                let raw = ((options.method as u64) << 7) | (dict_power << 10);
                 (packed, raw)
             } else {
-                (data.clone(), 0u64)
+                (data.clone(), store_raw)
             }
         };
 

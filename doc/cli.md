@@ -104,7 +104,8 @@ Common creation switches:
 | --- | --- |
 | `-ma5` | Create a RAR5/RAR7 archive (default) |
 | `-ma4` | Create a RAR4 archive |
-| `-m0` .. `-m5` | Compression method: store (0) through maximal (5) |
+| `-m0` .. `-m5` | Compression method: store (0) through maximal (5); varies search depth, lazy (`m1–m3`) vs optimal (`m4–m5`) parsing, and automatic filters (`m1` none, `m2` executables only, `m3+` executables + delta) |
+| `-md<size>[k/m/g]` | Dictionary size (128 KiB–2 GiB, rounded up to a power of two); defaults by method: m1 1 MiB, m2 2 MiB, m3 4 MiB, m4 16 MiB, m5 64 MiB |
 | `-s` | Enable solid compression |
 | `-s-`, `-s=-` | Disable solid compression |
 | `-sNf` | Reset solid group after N files |

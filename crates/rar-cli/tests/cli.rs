@@ -423,6 +423,7 @@ fn cli_add_store_compress_solid_and_extract() {
         ("store.rar", vec!["-m0"]),
         ("comp.rar", vec!["-m3"]),
         ("solid.rar", vec!["-m3", "-s", "-ds"]),
+        ("dict.rar", vec!["-m3", "-md16m"]),
     ] {
         let mut args = vec!["a"];
         args.extend(extra);
@@ -477,6 +478,14 @@ fn cli_add_store_compress_solid_and_extract() {
         comp_len < store_len / 2,
         "comp={comp_len} store={store_len}"
     );
+    let lt = Command::new(bin())
+        .current_dir(dir)
+        .args(["lt", "dict.rar"])
+        .output()
+        .unwrap();
+    assert!(lt.status.success());
+    let lt_out = String::from_utf8_lossy(&lt.stdout);
+    assert!(lt_out.contains("-md=16m"), "{lt_out}");
 }
 
 #[test]

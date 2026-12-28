@@ -184,7 +184,7 @@ fn solid_sorting_with_rarfiles_list_and_groups() {
         "readme.txt",
     ];
     for name in names {
-        fs::write(root.join(name), format!("content of {name}\n")).unwrap();
+        fs::write(root.join(name), format!("content of {name}\n").repeat(200)).unwrap();
     }
     let list_path = root.join("rarfiles.lst");
     fs::write(
@@ -1311,4 +1311,159 @@ fn rar5_ch_names_metadata_and_encrypted_headers() {
     let (repaired, report) = repair_archive(&damaged).unwrap();
     assert!(report.repaired_sectors >= 1);
     assert_eq!(repaired, good);
+}
+
+#[test]
+fn write_dictionary_size_defaults_and_override() {
+    let tmp = TempDir::new("dict");
+    let root = tmp.path();
+    let data = "The quick brown fox jumps over the lazy dog 0123456789\n".repeat(200);
+    fs::write(root.join("text.txt"), &data).unwrap();
+    let inputs = vec![root.join("text.txt")];
+
+    for method in 1..=5u8 {
+        let path = root.join(format!("m{method}.rar"));
+        let opts = WriteOptions {
+            method,
+            ..WriteOptions::default()
+        };
+        create_archive(&path, &inputs, &opts).unwrap();
+        let archive = Rar5Archive::open_path(&path).unwrap();
+        let fh = archive
+            .files()
+            .find_map(|h| h.file_header())
+            .filter(|f| !f.is_directory())
+            .expect("file header");
+        assert_eq!(fh.compression.method.code(), method);
+        assert_eq!(
+            fh.compression.dictionary_size,
+            rar_core::default_dictionary_size(method),
+            "method m{method}"
+        );
+    }
+
+    for (requested, expected, expected_power) in [
+        (128 * 1024u64, 128 * 1024u64, 0u8),
+        (5 * 1024 * 1024, 8 * 1024 * 1024, 6),
+        (16 * 1024 * 1024, 16 * 1024 * 1024, 7),
+        (64 * 1024 * 1024, 64 * 1024 * 1024, 9),
+    ] {
+        let path = root.join(format!("md-{requested}.rar"));
+        let opts = WriteOptions {
+            method: 3,
+            dictionary_size: Some(requested),
+            ..WriteOptions::default()
+        };
+        create_archive(&path, &inputs, &opts).unwrap();
+        let archive = Rar5Archive::open_path(&path).unwrap();
+        let fh = archive
+            .files()
+            .find_map(|h| h.file_header())
+            .filter(|f| !f.is_directory())
+            .expect("file header");
+        assert_eq!(fh.compression.dictionary_size, expected);
+        assert_eq!(fh.compression.dictionary_power, expected_power);
+        let dest = root.join(format!("out-{requested}"));
+        let report = extract_with_password(&path, &dest, None).unwrap();
+        assert_eq!(report.files, 1);
+        assert_eq!(
+            fs::read(out_path(&dest, root, "text.txt")).unwrap(),
+            data.as_bytes()
+        );
+    }
+}
+
+#[test]
+fn write_solid_stores_incompressible_files_without_breaking_state() {
+    use rar_core::CompressionMethod;
+
+    let tmp = TempDir::new("solid-store");
+    let root = tmp.path();
+
+    // Semi-random lowercase: entropy-coded well by Huffman, few long self-matches.
+    let mut x = 0x1234_5678u32;
+    let mut semi = Vec::with_capacity(100_000);
+    for _ in 0..100_000 {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        semi.push(b'a' + (x % 26) as u8);
+    }
+    let mut r = 0x9988_7766u32;
+    let mut random = Vec::with_capacity(50_000);
+    for _ in 0..50_000 {
+        r = r.wrapping_mul(1664525).wrapping_add(1013904223);
+        random.push((r >> 24) as u8);
+    }
+    fs::write(root.join("a.txt"), &semi).unwrap();
+    fs::write(root.join("rand.bin"), &random).unwrap();
+    fs::write(root.join("c.txt"), &semi).unwrap();
+    let inputs = vec![root.join("a.txt"), root.join("rand.bin"), root.join("c.txt")];
+
+    let path = root.join("solid-mixed.rar");
+    let opts = WriteOptions {
+        method: 3,
+        solid: true,
+        sort_solid: false,
+        ..WriteOptions::default()
+    };
+    create_archive(&path, &inputs, &opts).unwrap();
+    let archive = Rar5Archive::open_path(&path).unwrap();
+    let entries: Vec<_> = archive
+        .files()
+        .filter_map(|h| {
+            h.file_header()
+                .map(|f| (f.name.clone(), h.data_size, f.compression))
+        })
+        .collect();
+    assert_eq!(entries.len(), 3);
+    assert_ne!(entries[0].2.method, CompressionMethod::Store);
+    assert!(!entries[0].2.solid);
+    assert_eq!(entries[1].2.method, CompressionMethod::Store);
+    assert!(entries[1].2.solid, "stored member should keep solid flag");
+    assert_eq!(entries[1].1 as usize, random.len());
+    assert_ne!(entries[2].2.method, CompressionMethod::Store);
+    assert!(entries[2].2.solid);
+    assert!(
+        entries[2].1 < entries[0].1 / 4,
+        "c.txt should reuse the solid state from a.txt: a={} c={}",
+        entries[0].1,
+        entries[2].1
+    );
+
+    let dest = root.join("out-mixed");
+    let report = extract_with_password(&path, &dest, None).unwrap();
+    assert_eq!(report.files, 3);
+    assert_eq!(
+        fs::read(out_path(&dest, root, "a.txt")).unwrap(),
+        semi
+    );
+    assert_eq!(
+        fs::read(out_path(&dest, root, "rand.bin")).unwrap(),
+        random
+    );
+    assert_eq!(fs::read(out_path(&dest, root, "c.txt")).unwrap(), semi);
+
+    // Stored member as the very first file: it has no solid flag and creates
+    // no compressed state; the next compressed file starts a new group.
+    let path2 = root.join("solid-first-store.rar");
+    let inputs2 = vec![root.join("rand.bin"), root.join("c.txt")];
+    create_archive(&path2, &inputs2, &opts).unwrap();
+    let archive2 = Rar5Archive::open_path(&path2).unwrap();
+    let entries2: Vec<_> = archive2
+        .files()
+        .filter_map(|h| h.file_header().map(|f| (h.data_size, f.compression)))
+        .collect();
+    assert_eq!(entries2.len(), 2);
+    assert_eq!(entries2[0].1.method, CompressionMethod::Store);
+    assert!(!entries2[0].1.solid);
+    assert_ne!(entries2[1].1.method, CompressionMethod::Store);
+    assert!(!entries2[1].1.solid);
+    let dest2 = root.join("out-first");
+    extract_with_password(&path2, &dest2, None).unwrap();
+    assert_eq!(
+        fs::read(out_path(&dest2, root, "rand.bin")).unwrap(),
+        random
+    );
+    assert_eq!(fs::read(out_path(&dest2, root, "c.txt")).unwrap(), semi);
 }

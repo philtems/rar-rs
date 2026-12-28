@@ -401,6 +401,21 @@ pub(crate) fn best_generic_delta(data: &[u8], forced_channels: Option<u8>) -> Op
 /// Returns the transformed bytes (the data to feed to the LZ encoder) and the
 /// list of filter records (absolute ranges in the original file) to emit in the
 /// compressed stream.
+pub(crate) fn apply_encoder_filters_for_method(
+    data: &[u8],
+    opts: &EncoderFilterOptions,
+    method: u8,
+) -> Result<(Vec<u8>, Vec<FilterRecord>)> {
+    let mut effective = opts.clone();
+    if effective.executable == FilterMode::Auto && method <= 1 {
+        effective.executable = FilterMode::Disabled;
+    }
+    if effective.delta == FilterMode::Auto && method <= 2 {
+        effective.delta = FilterMode::Disabled;
+    }
+    apply_encoder_filters(data, &effective)
+}
+
 pub(crate) fn apply_encoder_filters(
     data: &[u8],
     opts: &EncoderFilterOptions,
@@ -649,6 +664,33 @@ mod tests {
         assert_eq!(records[0].channels, 3);
         assert_eq!(records[0].start, 54);
         roundtrip_with_options(&bmp, &opts);
+    }
+
+    #[test]
+    fn method_filter_effort_and_forced_override() {
+        let mut data = Vec::new();
+        let mut seed = 0xABCD_1234u32;
+        for i in 0..3000u32 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            if i % 3 == 0 {
+                data.push(if i % 2 == 0 { 0xE8 } else { 0xE9 });
+                data.extend_from_slice(&((seed as i32) % 0x2000).to_le_bytes());
+            } else {
+                data.push(seed as u8);
+            }
+        }
+        let auto = EncoderFilterOptions::default();
+        let (_, rec_m1) = apply_encoder_filters_for_method(&data, &auto, 1).unwrap();
+        assert!(rec_m1.is_empty(), "auto filters should be off for -m1");
+        let (_, rec_m3) = apply_encoder_filters_for_method(&data, &auto, 3).unwrap();
+        assert!(!rec_m3.is_empty(), "auto executable filter should run for -m3");
+        let forced = EncoderFilterOptions {
+            executable: FilterMode::Force,
+            delta: FilterMode::Disabled,
+            delta_channels: None,
+        };
+        let (_, rec_forced) = apply_encoder_filters_for_method(&data, &forced, 1).unwrap();
+        assert!(!rec_forced.is_empty(), "-mc forces override method defaults");
     }
 
     #[test]

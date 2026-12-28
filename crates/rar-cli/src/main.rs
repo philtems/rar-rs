@@ -881,7 +881,7 @@ fn usage() {
          \x20 rar-rs rc <volume.rar|file.rev>      reconstruct volumes via .rev\n\
          \x20 rar-rs a  [switches] <archive.rar> <files...>  create RAR5/RAR4 archive\n\
          \x20   switches for a: -ma4|-ma5 -m0..-m5 -s[-|=params] -ds -v<size> -rr[N] -rv<N>\n\
-         \x20                   -p<pwd> -hp<pwd> -htb -z<file> -qo[-|+] -sfx[module] -idq\n\
+         \x20                   -md<size> -p<pwd> -hp<pwd> -htb -z<file> -qo[-|+] -sfx[module] -idq\n\
          \x20                   -ts[m,c,a,p] -ow -ams -os (Unix stream file:stream)\n\
          \x20 rar-rs u|f|m[f] [switches] <archive> <files...>  update / freshen / move\n\
          \x20 rar-rs d  [-p<pwd>] <archive> <patterns...>  delete files (RAR5/RAR4)\n\
@@ -1122,6 +1122,24 @@ fn parse_size_suffix(s: &str) -> Option<u64> {
     digits.parse::<u64>().ok().map(|n| n.saturating_mul(mult))
 }
 
+fn apply_dictionary_switch(arg: &str, opts: &mut WriteOptions) -> bool {
+    let Some(rest) = arg.strip_prefix("-md") else {
+        return false;
+    };
+    if rest.is_empty() {
+        eprintln!("-md: missing dictionary size");
+        return true;
+    }
+    if let Some(size) = parse_size_suffix(rest) {
+        if size > 0 {
+            opts.dictionary_size = Some(size);
+            return true;
+        }
+    }
+    eprintln!("-md: invalid dictionary size '{rest}'");
+    true
+}
+
 fn parse_solid_params(rest: &str, opts: &mut WriteOptions) {
     if rest == "-" {
         opts.solid = false;
@@ -1353,6 +1371,9 @@ fn cmd_add(args: &[String]) -> rar_core::Result<()> {
             }
             if let Some(rest) = a.strip_prefix("-mc") {
                 parse_mc_params(rest, &mut opts);
+                continue;
+            }
+            if apply_dictionary_switch(a, &mut opts) {
                 continue;
             }
             if a == "-ma4" {
@@ -2105,6 +2126,9 @@ fn cmd_update(cmd: &str, args: &[String]) -> rar_core::Result<()> {
             }
             if let Some(rest) = a.strip_prefix("-mc") {
                 parse_mc_params(rest, &mut opts);
+                continue;
+            }
+            if apply_dictionary_switch(a, &mut opts) {
                 continue;
             }
             if a == "-ma4" {
