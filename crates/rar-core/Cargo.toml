@@ -1,0 +1,10 @@
+[package]
+name = "rar-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+description = "Pure Rust implementation of the RAR archive format (reader/parser first)"
+
+[dependencies]

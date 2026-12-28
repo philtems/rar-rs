@@ -1,0 +1,15 @@
+[package]
+name = "rar-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+description = "CLI for rar-core (RAR format pure Rust implementation)"
+
+[[bin]]
+name = "rar-rs"
+path = "src/main.rs"
+
+[dependencies]
+rar-core = { path = "../rar-core" }

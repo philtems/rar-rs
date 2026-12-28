@@ -1,0 +1,11 @@
+pub mod aes;
+pub mod blake2sp;
+pub mod crc;
+pub mod gf16;
+pub mod gf8;
+pub mod hmac;
+pub mod legacy;
+pub mod rar4;
+pub mod rar5;
+pub mod sha1;
+pub mod sha256;
