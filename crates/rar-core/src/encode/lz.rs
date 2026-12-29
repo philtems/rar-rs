@@ -8,11 +8,14 @@
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Barrier;
 
 use crate::codec::bitwriter::BitWriter;
 use crate::codec::rar5::filter::{FilterKind, FilterRecord};
 use crate::encode::filter::{apply_encoder_filters_for_method, kind_code, EncoderFilterOptions};
 use crate::error::Result;
+use crate::profile::{prof_elapsed_ns, prof_now, ProfileStats};
 
 pub const DICT_SIZE: u32 = 1 << 20; // 1 MiB default for standalone encoder/tests
 pub const MIN_DICT_SIZE: u32 = 128 * 1024;
@@ -57,15 +60,16 @@ fn hash_key8(lo: u32, hi: u32) -> u32 {
     let v = v.wrapping_mul(0x9E37_79B1_85EB_CA87);
     (v >> 32) as u32
 }
-const PARSE_WINDOW: usize = 8192;
-const PARSE_MASK: usize = PARSE_WINDOW - 1;
+const PARSE_CHUNK_SIZE: usize = 128 * 1024;
+const MAX_PARALLEL_CHUNKS: usize = 8;
 const BLOCK_BITS_LIMIT: usize = 1 << 20; // 128 KiB per block
                                          // Static bit-cost model used by the optimal parser. Costs are in bits.
-const COST_LITERAL: u64 = 8;
-const COST_NC: u64 = 7;
-const COST_DC: u64 = 5;
-const COST_LDC: u64 = 4;
-const COST_RC: u64 = 5;
+const COST_INF: u32 = u32::MAX / 4;
+const COST_LITERAL: u32 = 8;
+const COST_NC: u32 = 7;
+const COST_DC: u32 = 5;
+const COST_LDC: u32 = 4;
+const COST_RC: u32 = 5;
 const NC_SIZE: usize = 306;
 const DC_SIZE: usize = 64;
 const LDC_SIZE: usize = 16;
@@ -127,21 +131,21 @@ const fn build_length_slot_table() -> [LenSlotInfo; MAX_MATCH + 1] {
 
 const LEN_SLOT_TABLE: [LenSlotInfo; MAX_MATCH + 1] = build_length_slot_table();
 
-const fn build_dist_cost_table() -> [u64; 32] {
-    let mut table = [0u64; 32];
+const fn build_dist_cost_table() -> [u32; 32] {
+    let mut table = [0u32; 32];
     let mut bits = 0usize;
     while bits < 32 {
         table[bits] = if bits <= 3 {
-            bits as u64
+            bits as u32
         } else {
-            (bits - 4) as u64 + COST_LDC
+            (bits - 4) as u32 + COST_LDC
         };
         bits += 1;
     }
     table
 }
 
-const DIST_COST_BY_BITS: [u64; 32] = build_dist_cost_table();
+const DIST_COST_BY_BITS: [u32; 32] = build_dist_cost_table();
 
 #[derive(Debug, Clone, Copy)]
 enum Sym {
@@ -466,7 +470,8 @@ fn encode_symbol_adaptive(
     }
 }
 
-fn encode_block(bw: &mut BitWriter, block: &[Sym]) {
+fn encode_block(bw: &mut BitWriter, block: &[Sym], prof: &mut ProfileStats) {
+    let t_counts = prof_now();
     let mut nc_freqs = [0u64; NC_SIZE];
     let mut dc_freqs = [0u64; DC_SIZE];
     let mut ldc_freqs = [0u64; LDC_SIZE];
@@ -480,14 +485,20 @@ fn encode_block(bw: &mut BitWriter, block: &[Sym]) {
             &mut rc_freqs,
         );
     }
+    prof.add_huffman_counts_ns(prof_elapsed_ns(t_counts));
+    prof.record_block(block.len() as u64, &nc_freqs);
+    let t_tables = prof_now();
     let nc = EncoderTable::from_freqs(&nc_freqs);
     let dc = EncoderTable::from_freqs(&dc_freqs);
     let ldc = EncoderTable::from_freqs(&ldc_freqs);
     let rc = EncoderTable::from_freqs(&rc_freqs);
     write_tables(bw, &nc, &dc, &ldc, &rc);
+    prof.add_huffman_tables_ns(prof_elapsed_ns(t_tables));
+    let t_symbols = prof_now();
     for &sym in block {
         encode_symbol_adaptive(bw, &nc, &dc, &ldc, &rc, sym);
     }
+    prof.add_huffman_symbols_ns(prof_elapsed_ns(t_symbols));
 }
 
 #[inline(always)]
@@ -513,12 +524,12 @@ fn length_slot(len: u32) -> (u32, u32, u32) {
 }
 
 #[inline(always)]
-fn length_extra_bits(len: u32) -> u64 {
+fn length_extra_bits(len: u32) -> u32 {
     let idx = len as usize;
     if len >= 2 && idx <= MAX_MATCH {
-        LEN_SLOT_TABLE[idx].extra_bits as u64
+        LEN_SLOT_TABLE[idx].extra_bits as u32
     } else {
-        length_slot(len).1 as u64
+        length_slot(len).1
     }
 }
 
@@ -560,7 +571,7 @@ fn distance_bits(dist: u32) -> u32 {
 }
 
 #[inline(always)]
-fn match_new_cost(len: u32, dist: u32) -> u64 {
+fn match_new_cost(len: u32, dist: u32) -> u32 {
     let base_len = len - distance_adjust(dist);
     let length_bits = length_extra_bits(base_len);
     let dist_bits = distance_bits(dist) as usize;
@@ -568,7 +579,7 @@ fn match_new_cost(len: u32, dist: u32) -> u64 {
 }
 
 #[inline(always)]
-fn match_rep_cost(len: u32) -> u64 {
+fn match_rep_cost(len: u32) -> u32 {
     COST_NC + length_extra_bits(len) + COST_RC
 }
 
@@ -626,7 +637,7 @@ fn candidate_lengths_sparse(lo: usize, hi: usize, out: &mut [usize]) -> usize {
     if lo > hi {
         return 0;
     }
-    if hi - lo < 4 {
+    if hi - lo < 2 {
         let mut n = 0usize;
         let mut len = lo;
         while len <= hi {
@@ -636,59 +647,71 @@ fn candidate_lengths_sparse(lo: usize, hi: usize, out: &mut [usize]) -> usize {
         }
         n
     } else {
-        out[0] = lo;
-        out[1] = lo + 1;
-        out[2] = hi - 1;
-        out[3] = hi;
-        4
+        out[0] = hi - 1;
+        out[1] = hi;
+        2
     }
+}
+
+#[inline(always)]
+fn candidate_lengths_rep(lo: usize, hi: usize, out: &mut [usize]) -> usize {
+    if lo > hi {
+        return 0;
+    }
+    out[0] = hi;
+    1
 }
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn relax_new_match(
-    cur_cost: u64,
+    cur_cost: u32,
     cur_reps: [u32; 4],
     i: usize,
     dist32: u32,
     l: usize,
     min_lo: usize,
-    cost_ring: &mut [u64],
-    reps_ring: &mut [[u32; 4]],
-    choice_ring: &mut [Choice],
+    costs: &mut [u32],
+    reps: &mut [[u32; 4]],
+    choices: &mut [Choice],
     lens: &mut [usize],
     sparse: bool,
+    prof: &mut ProfileStats,
 ) {
     let adjust = distance_adjust(dist32) as usize;
     let lo = min_lo.max(2 + adjust);
     if lo > l {
         return;
     }
+    prof.inc_relax_call();
     let next_reps = [dist32, cur_reps[0], cur_reps[1], cur_reps[2]];
     let dbits = distance_bits(dist32);
     let dist_cost = if dbits <= 3 {
-        dbits as u64
+        dbits
     } else {
-        (dbits - 4) as u64 + COST_LDC
+        (dbits - 4) + COST_LDC
     };
     let count = if sparse {
         candidate_lengths_sparse(lo, l, lens)
     } else {
         candidate_lengths(lo, l, lens)
     };
+    let base_cost = cur_cost.saturating_add(COST_NC + COST_DC + dist_cost);
     for &match_len in &lens[..count] {
-        let length_bits = LEN_SLOT_TABLE[match_len - adjust].extra_bits as u64;
-        let cost = cur_cost.saturating_add(COST_NC + length_bits + COST_DC + dist_cost);
-        let idx = (i + match_len) & PARSE_MASK;
-        if cost < cost_ring[idx] {
-            cost_ring[idx] = cost;
-            reps_ring[idx] = next_reps;
-            choice_ring[idx] = Choice {
+        prof.inc_relax_iteration();
+        let length_bits = LEN_SLOT_TABLE[match_len - adjust].extra_bits as u32;
+        let cost = base_cost.saturating_add(length_bits);
+        let idx = i + match_len;
+        if cost < costs[idx] {
+            costs[idx] = cost;
+            reps[idx] = next_reps;
+            choices[idx] = Choice {
                 kind: 2,
                 k: 0,
                 len: match_len as u16,
                 dist: dist32,
             };
+            prof.inc_relax_update();
         }
     }
 }
@@ -717,63 +740,91 @@ fn symbol_output_len(sym: Sym) -> u64 {
     }
 }
 
-/// Compact storage for the optimal parser's per-position decisions.
-/// 5 bytes/position when the dictionary fits in 25 bits (<= 32 MiB - 1),
-/// 6 bytes/position otherwise (up to u32 distances).
-struct PackedChoices {
-    data: Vec<u8>,
-    width: usize,
+/// Per-worker DP buffers for the deep-key optimal parser.
+#[derive(Default)]
+struct DpScratch {
+    costs: Vec<u32>,
+    reps: Vec<[u32; 4]>,
+    choices: Vec<Choice>,
+    path_bits: Vec<u8>,
+    tokens: Vec<Sym>,
 }
 
-impl PackedChoices {
-    fn new(capacity: usize, dict_size: usize) -> Self {
-        let width = if dict_size <= ((1usize << 25) - 1) {
-            5
-        } else {
-            6
-        };
-        Self {
-            data: Vec::with_capacity(capacity.saturating_mul(width)),
-            width,
+#[inline(always)]
+fn pack_pair(a: u32, b: u32) -> u64 {
+    (a as u64) | ((b as u64) << 32)
+}
+
+#[inline(always)]
+fn unpack_pair(v: u64) -> [u32; 2] {
+    [v as u32, (v >> 32) as u32]
+}
+
+const PACK_PAIR_MAX: u64 = (u32::MAX as u64) | ((u32::MAX as u64) << 32);
+
+/// Precomputed candidate arrays for one batch of deep-key chunks. Atomics
+/// allow the bucket-partitioned precompute workers to fill disjoint entries
+/// concurrently without unsafe code (relaxed ordering is sufficient: each
+/// index has a single writer, and join/barriers provide the ordering).
+#[derive(Default)]
+struct HintBuffer {
+    short_cands: Vec<AtomicU64>,
+    mid_cands: Vec<AtomicU64>,
+    deep_heads: Vec<AtomicU32>,
+    deep_links: Vec<AtomicU32>,
+}
+
+impl HintBuffer {
+    fn ensure_len(&mut self, n: usize) {
+        if self.short_cands.len() < n {
+            self.short_cands
+                .resize_with(n, || AtomicU64::new(PACK_PAIR_MAX));
+            self.mid_cands
+                .resize_with(n, || AtomicU64::new(PACK_PAIR_MAX));
+            self.deep_heads
+                .resize_with(n, || AtomicU32::new(u32::MAX));
+            self.deep_links
+                .resize_with(n, || AtomicU32::new(u32::MAX));
         }
     }
+}
 
-    #[inline]
-    fn push(&mut self, choice: Choice) {
-        let value: u64 = match choice.kind {
-            2 => choice.dist as u64,
-            _ => choice.k as u64,
-        };
-        let packed = (choice.kind as u64) | (((choice.len as u64) & 0x1FFF) << 2) | (value << 15);
-        let bytes = packed.to_le_bytes();
-        self.data.extend_from_slice(&bytes[..self.width]);
-    }
+/// Shared bucket-index arrays for the bucket-partitioned parallel precompute.
+#[derive(Default)]
+struct PrecomputeScratch {
+    short_buckets: Vec<AtomicU32>,
+    mid_buckets: Vec<AtomicU32>,
+    deep_buckets: Vec<AtomicU32>,
+}
 
-    #[inline]
-    fn get(&self, index: usize) -> Choice {
-        let off = index * self.width;
-        let mut bytes = [0u8; 8];
-        bytes[..self.width].copy_from_slice(&self.data[off..off + self.width]);
-        let packed = u64::from_le_bytes(bytes);
-        let kind = (packed & 3) as u8;
-        let len = ((packed >> 2) & 0x1FFF) as u16;
-        let value = (packed >> 15) as u32;
-        match kind {
-            0 => Choice::literal(value as u8),
-            1 => Choice {
-                kind: 1,
-                k: value as u8,
-                len,
-                dist: 0,
-            },
-            _ => Choice {
-                kind: 2,
-                k: 0,
-                len,
-                dist: value,
-            },
+impl PrecomputeScratch {
+    fn ensure_len(&mut self, n: usize) {
+        if self.short_buckets.len() < n {
+            self.short_buckets
+                .resize_with(n, || AtomicU32::new(u32::MAX));
+            self.mid_buckets
+                .resize_with(n, || AtomicU32::new(u32::MAX));
+            self.deep_buckets
+                .resize_with(n, || AtomicU32::new(u32::MAX));
         }
     }
+}
+
+/// Reusable per-call scratch buffers for the chunked optimal parser.
+#[derive(Default)]
+struct ParseScratch {
+    costs: Vec<u32>,
+    reps: Vec<[u32; 4]>,
+    choices: Vec<Choice>,
+    path_bits: Vec<u8>,
+    short_cands: Vec<[u32; 2]>,
+    mid_cands: Vec<[u32; 2]>,
+    deep_heads: Vec<u32>,
+    deep_links: Vec<u32>,
+    dp_pool: Vec<DpScratch>,
+    hint_a: HintBuffer,
+    hint_b: HintBuffer,
+    pre: PrecomputeScratch,
 }
 
 /// Streaming RAR5 symbol sink: injects filter records, splits blocks at the
@@ -786,6 +837,7 @@ struct SymbolSink<'r> {
     out_pos: u64,
     records: &'r [FilterRecord],
     rec_idx: usize,
+    prof: ProfileStats,
 }
 
 impl<'r> SymbolSink<'r> {
@@ -797,6 +849,7 @@ impl<'r> SymbolSink<'r> {
             out_pos: 0,
             records,
             rec_idx: 0,
+            prof: ProfileStats::default(),
         }
     }
 
@@ -811,7 +864,9 @@ impl<'r> SymbolSink<'r> {
 
     fn flush(&mut self, last: bool) {
         let mut bw = BitWriter::new();
-        encode_block(&mut bw, &self.block);
+        let t_enc = prof_now();
+        encode_block(&mut bw, &self.block, &mut self.prof);
+        self.prof.add_huffman_ns(prof_elapsed_ns(t_enc));
         let (data, used) = bw.finish();
         self.out
             .extend_from_slice(&build_block(data, used, true, last));
@@ -839,7 +894,7 @@ impl<'r> SymbolSink<'r> {
         self.out_pos += sym_len;
     }
 
-    fn finish(mut self) -> Vec<u8> {
+    fn finish(mut self) -> (Vec<u8>, ProfileStats) {
         while self.rec_idx < self.records.len() {
             let rec = &self.records[self.rec_idx];
             let delta = rec.start.saturating_sub(self.out_pos);
@@ -853,14 +908,16 @@ impl<'r> SymbolSink<'r> {
         }
         if self.block.is_empty() && self.out.is_empty() {
             let mut bw = BitWriter::new();
-            encode_block(&mut bw, &[]);
+            let t_enc = prof_now();
+            encode_block(&mut bw, &[], &mut self.prof);
+            self.prof.add_huffman_ns(prof_elapsed_ns(t_enc));
             let (data, used) = bw.finish();
             self.out
                 .extend_from_slice(&build_block(data, used, true, true));
         } else {
             self.flush(true);
         }
-        self.out
+        (self.out, self.prof)
     }
 }
 
@@ -958,19 +1015,19 @@ impl Effort {
 /// same distance. This lets the optimal parser resume prefix comparisons where
 /// the previous position stopped instead of rescanning the whole match.
 struct MatchCache {
-    slots: [(u32, usize); 32],
+    slots: [(u32, usize); 128],
 }
 
 impl MatchCache {
     fn new() -> Self {
         Self {
-            slots: [(0, 0); 32],
+            slots: [(0, 0); 128],
         }
     }
 
     #[inline(always)]
     fn slot(dist: u32) -> usize {
-        ((dist.wrapping_mul(0x9E37_79B1)) >> 27) as usize
+        ((dist.wrapping_mul(0x9E37_79B1)) >> 25) as usize
     }
 
     #[inline(always)]
@@ -1044,24 +1101,28 @@ struct UndoState {
     prev_slots: Vec<(u32, u32)>,
 }
 
+/// One interleaved 2-way hash-table slot: head position, key/tag and
+/// generation. Keeping the three words contiguous cuts the number of cache
+/// lines touched by a table probe.
+#[derive(Clone, Copy, Default)]
+struct TableSlot {
+    head: u32,
+    key: u32,
+    gen: u32,
+}
+
 /// Stateful LZ encoder. Keeps history/hash/repeated distances across solid files.
 pub struct LzEncoder {
     /// Ring buffer of committed history bytes (absolute position & mask).
     history: Vec<u8>,
-    head: Vec<u32>,
-    head_keys: Vec<u32>,
-    table_gen: Vec<u32>,
+    head: Vec<TableSlot>,
     current_gen: u32,
     /// Ring buffer of previous positions in hash chains (absolute position & mask).
     prev: Vec<u32>,
     use_key_table: bool,
     use_deep_key: bool,
-    short_head: Vec<u32>,
-    short_keys: Vec<u32>,
-    short_gen: Vec<u32>,
-    mid_head: Vec<u32>,
-    mid_keys: Vec<u32>,
-    mid_gen: Vec<u32>,
+    short_tab: Vec<TableSlot>,
+    mid_tab: Vec<TableSlot>,
     rep: [u32; 4],
     last_len: u32,
     dict_size: usize,
@@ -1075,6 +1136,9 @@ pub struct LzEncoder {
     undo: Option<UndoState>,
     undo_generation: u32,
     undo_seen: Vec<u32>,
+    parse_scratch: ParseScratch,
+    threads: usize,
+    profile: ProfileStats,
 }
 
 impl Default for LzEncoder {
@@ -1104,7 +1168,7 @@ impl LzEncoder {
 
     /// Encoder using a direct 2-way exact-key hash table instead of the hash
     /// chain bucket table (for non-solid compression; no undo state needed).
-    pub(crate) fn with_dictionary_method_and_key_table(dict_size: u32, method: u8) -> Self {
+    pub fn with_dictionary_method_and_key_table(dict_size: u32, method: u8) -> Self {
         Self::build(dict_size, method, true)
     }
 
@@ -1119,44 +1183,25 @@ impl LzEncoder {
         } else {
             HASH_SIZE
         };
-        let head_keys = if use_key_table {
-            vec![0u32; head_len]
+        let short_tab = if use_deep_key {
+            vec![TableSlot::default(); SHORT_TABLE_SLOTS]
         } else {
             Vec::new()
         };
-        let (short_head, short_keys, short_gen) = if use_deep_key {
-            (
-                vec![0u32; SHORT_TABLE_SLOTS],
-                vec![0u32; SHORT_TABLE_SLOTS],
-                vec![0u32; SHORT_TABLE_SLOTS],
-            )
+        let mid_tab = if use_deep_key {
+            vec![TableSlot::default(); MID_TABLE_SLOTS]
         } else {
-            (Vec::new(), Vec::new(), Vec::new())
-        };
-        let (mid_head, mid_keys, mid_gen) = if use_deep_key {
-            (
-                vec![0u32; MID_TABLE_SLOTS],
-                vec![0u32; MID_TABLE_SLOTS],
-                vec![0u32; MID_TABLE_SLOTS],
-            )
-        } else {
-            (Vec::new(), Vec::new(), Vec::new())
+            Vec::new()
         };
         Self {
             history: Vec::new(),
-            head: vec![0u32; head_len],
-            head_keys,
-            table_gen: vec![0u32; head_len],
+            head: vec![TableSlot::default(); head_len],
             current_gen: 1,
             prev: Vec::new(),
             use_key_table,
             use_deep_key,
-            short_head,
-            short_keys,
-            short_gen,
-            mid_head,
-            mid_keys,
-            mid_gen,
+            short_tab,
+            mid_tab,
             rep: [0; 4],
             last_len: 0,
             dict_size: dict_size as usize,
@@ -1168,7 +1213,32 @@ impl LzEncoder {
             undo: None,
             undo_generation: 0,
             undo_seen: Vec::new(),
+            parse_scratch: ParseScratch::default(),
+            threads: 1,
+            profile: ProfileStats::default(),
         }
+    }
+
+    /// Configure the number of worker threads used inside a single file for
+    /// the non-solid deep-key optimal parser (clamped to 1..=64).
+    pub fn set_threads(&mut self, threads: usize) {
+        self.threads = threads.clamp(1, 64);
+    }
+
+    /// Number of worker threads configured for intra-file parsing.
+    pub fn threads(&self) -> usize {
+        self.threads
+    }
+
+    /// Snapshot of accumulated encoder profiling counters (zeros unless built
+    /// with the `profile` Cargo feature enabled).
+    pub fn profile(&self) -> ProfileStats {
+        self.profile.clone()
+    }
+
+    /// Take and reset the accumulated encoder profiling counters.
+    pub fn take_profile(&mut self) -> ProfileStats {
+        std::mem::take(&mut self.profile)
     }
 
     pub fn dictionary_size(&self) -> u32 {
@@ -1179,9 +1249,9 @@ impl LzEncoder {
         self.history_len = 0;
         self.current_gen = self.current_gen.wrapping_add(1);
         if self.current_gen == 0 {
-            self.table_gen.fill(0);
-            self.short_gen.fill(0);
-            self.mid_gen.fill(0);
+            self.head.fill(TableSlot::default());
+            self.short_tab.fill(TableSlot::default());
+            self.mid_tab.fill(TableSlot::default());
             self.current_gen = 1;
         }
         self.rep = [0; 4];
@@ -1228,8 +1298,9 @@ impl LzEncoder {
         };
         self.pending_history = None;
         for (bucket, old_head, old_gen) in undo.touched_heads {
-            self.head[bucket as usize] = old_head;
-            self.table_gen[bucket as usize] = old_gen;
+            let slot = &mut self.head[bucket as usize];
+            slot.head = old_head;
+            slot.gen = old_gen;
         }
         for (slot, old_prev) in undo.prev_slots {
             self.prev[slot as usize] = old_prev;
@@ -1300,24 +1371,64 @@ impl LzEncoder {
     }
 
     #[inline(always)]
+    fn history_key2_eq(&self, abs: usize, data: &[u8], base: usize, key: u16) -> bool {
+        if abs >= base {
+            let off = abs - base;
+            if off + 2 <= data.len() {
+                return u16::from_le_bytes(data[off..off + 2].try_into().unwrap()) == key;
+            }
+        }
+        self.history_byte(abs, data, base) == key as u8
+            && self.history_byte(abs + 1, data, base) == (key >> 8) as u8
+    }
+
+    #[inline(always)]
+    fn history_key8_eq(&self, abs: usize, data: &[u8], base: usize, key: u64) -> bool {
+        if abs >= base {
+            let off = abs - base;
+            if off + 8 <= data.len() {
+                return u64::from_le_bytes(data[off..off + 8].try_into().unwrap()) == key;
+            }
+        }
+        let lo = self.history_key4(abs, data, base) as u64
+            | ((self.history_key4(abs + 4, data, base) as u64) << 32);
+        lo == key
+    }
+
+    #[inline(always)]
+    fn history_key16_eq(&self, abs: usize, data: &[u8], base: usize, key: u128) -> bool {
+        if abs >= base {
+            let off = abs - base;
+            if off + 16 <= data.len() {
+                return u128::from_le_bytes(data[off..off + 16].try_into().unwrap()) == key;
+            }
+        }
+        let lo = self.history_key4(abs, data, base) as u64
+            | ((self.history_key4(abs + 4, data, base) as u64) << 32);
+        let hi = self.history_key4(abs + 8, data, base) as u64
+            | ((self.history_key4(abs + 12, data, base) as u64) << 32);
+        ((lo as u128) | ((hi as u128) << 64)) == key
+    }
+
+    #[inline(always)]
     fn key_slot_matches(&self, slot: usize, key: u32) -> bool {
-        self.table_gen[slot] == self.current_gen
-            && self.head[slot] != u32::MAX
-            && self.head_keys[slot] == key
+        let e = &self.head[slot];
+        e.gen == self.current_gen && e.head != u32::MAX && e.key == key
     }
 
     #[inline(always)]
     fn key_slot_occupied(&self, slot: usize) -> bool {
-        self.table_gen[slot] == self.current_gen && self.head[slot] != u32::MAX
+        let e = &self.head[slot];
+        e.gen == self.current_gen && e.head != u32::MAX
     }
 
     #[inline(always)]
     fn table_head(&self, key: u32) -> u32 {
         let base = key_bucket(key);
         if self.key_slot_matches(base, key) {
-            self.head[base]
+            self.head[base].head
         } else if self.key_slot_matches(base + 1, key) {
-            self.head[base + 1]
+            self.head[base + 1].head
         } else {
             u32::MAX
         }
@@ -1325,90 +1436,45 @@ impl LzEncoder {
 
     #[inline(always)]
     fn short_slot_matches(&self, slot: usize, key: u32) -> bool {
-        self.short_gen[slot] == self.current_gen
-            && self.short_head[slot] != u32::MAX
-            && self.short_keys[slot] == key
+        let e = &self.short_tab[slot];
+        e.gen == self.current_gen && e.head != u32::MAX && e.key == key
     }
 
     #[inline(always)]
     fn short_slot_occupied(&self, slot: usize) -> bool {
-        self.short_gen[slot] == self.current_gen && self.short_head[slot] != u32::MAX
-    }
-
-    #[inline(always)]
-    fn short_candidates(&self, key: u32) -> [u32; 2] {
-        let base = short_key_bucket(key);
-        let mut out = [u32::MAX; 2];
-        if self.short_slot_matches(base, key) {
-            out[0] = self.short_head[base];
-        }
-        if self.short_slot_matches(base + 1, key) {
-            if out[0] == u32::MAX {
-                out[0] = self.short_head[base + 1];
-            } else {
-                out[1] = self.short_head[base + 1];
-            }
-        }
-        out
+        let e = &self.short_tab[slot];
+        e.gen == self.current_gen && e.head != u32::MAX
     }
 
     #[inline(always)]
     fn deep_slot_matches(&self, slot: usize, tag: u32) -> bool {
-        self.table_gen[slot] == self.current_gen
-            && self.head[slot] != u32::MAX
-            && self.head_keys[slot] == tag
+        let e = &self.head[slot];
+        e.gen == self.current_gen && e.head != u32::MAX && e.key == tag
     }
 
     #[inline(always)]
     fn deep_slot_occupied(&self, slot: usize) -> bool {
-        self.table_gen[slot] == self.current_gen && self.head[slot] != u32::MAX
-    }
-
-    #[inline(always)]
-    fn deep_table_head(&self, tag: u32) -> u32 {
-        let base = long_key_bucket(tag);
-        if self.deep_slot_matches(base, tag) {
-            self.head[base]
-        } else if self.deep_slot_matches(base + 1, tag) {
-            self.head[base + 1]
-        } else {
-            u32::MAX
-        }
+        let e = &self.head[slot];
+        e.gen == self.current_gen && e.head != u32::MAX
     }
 
     #[inline(always)]
     fn mid_slot_matches(&self, slot: usize, key: u32) -> bool {
-        self.mid_gen[slot] == self.current_gen
-            && self.mid_head[slot] != u32::MAX
-            && self.mid_keys[slot] == key
+        let e = &self.mid_tab[slot];
+        e.gen == self.current_gen && e.head != u32::MAX && e.key == key
     }
 
     #[inline(always)]
     fn mid_slot_occupied(&self, slot: usize) -> bool {
-        self.mid_gen[slot] == self.current_gen && self.mid_head[slot] != u32::MAX
+        let e = &self.mid_tab[slot];
+        e.gen == self.current_gen && e.head != u32::MAX
     }
 
-    #[inline(always)]
-    fn mid_candidates(&self, key: u32) -> [u32; 2] {
-        let base = mid_key_bucket(key);
-        let mut out = [u32::MAX; 2];
-        if self.mid_slot_matches(base, key) {
-            out[0] = self.mid_head[base];
-        }
-        if self.mid_slot_matches(base + 1, key) {
-            if out[0] == u32::MAX {
-                out[0] = self.mid_head[base + 1];
-            } else {
-                out[1] = self.mid_head[base + 1];
-            }
-        }
-        out
-    }
-
-    fn insert_pos_deep(&mut self, pos: usize, off: usize, data: &[u8]) {
+    /// Insert a position into the short/mid/deep tables and return the
+    /// previous head of its deep-key chain when the position reaches the deep
+    /// table (offsets with at least 16 bytes available).
+    fn insert_pos_deep_hint(&mut self, pos: usize, off: usize, data: &[u8]) -> Option<u32> {
         let key4 = u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
-        // Short 4-byte exact-key table (2-way, no chain) provides recent
-        // candidates for lengths 4..7.
         let sbase = short_key_bucket(key4);
         let sslot = if self.short_slot_matches(sbase, key4) {
             sbase
@@ -1418,16 +1484,18 @@ impl LzEncoder {
             sbase
         } else if !self.short_slot_occupied(sbase + 1) {
             sbase + 1
-        } else if self.short_head[sbase] <= self.short_head[sbase + 1] {
+        } else if self.short_tab[sbase].head <= self.short_tab[sbase + 1].head {
             sbase
         } else {
             sbase + 1
         };
-        self.short_gen[sslot] = self.current_gen;
-        self.short_head[sslot] = pos as u32;
-        self.short_keys[sslot] = key4;
+        self.short_tab[sslot] = TableSlot {
+            head: pos as u32,
+            key: key4,
+            gen: self.current_gen,
+        };
         if off + 8 > data.len() {
-            return;
+            return None;
         }
         let key4_hi = u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap());
         let tag8 = hash_key8(key4, key4_hi);
@@ -1440,16 +1508,18 @@ impl LzEncoder {
             mbase
         } else if !self.mid_slot_occupied(mbase + 1) {
             mbase + 1
-        } else if self.mid_head[mbase] <= self.mid_head[mbase + 1] {
+        } else if self.mid_tab[mbase].head <= self.mid_tab[mbase + 1].head {
             mbase
         } else {
             mbase + 1
         };
-        self.mid_gen[mslot] = self.current_gen;
-        self.mid_head[mslot] = pos as u32;
-        self.mid_keys[mslot] = tag8;
+        self.mid_tab[mslot] = TableSlot {
+            head: pos as u32,
+            key: tag8,
+            gen: self.current_gen,
+        };
         if off + 16 > data.len() {
-            return;
+            return None;
         }
         let key4_2 = u32::from_le_bytes(data[off + 8..off + 12].try_into().unwrap());
         let key4_3 = u32::from_le_bytes(data[off + 12..off + 16].try_into().unwrap());
@@ -1464,24 +1534,528 @@ impl LzEncoder {
             base
         } else if !self.deep_slot_occupied(base + 1) {
             base + 1
-        } else if self.head[base] <= self.head[base + 1] {
+        } else if self.head[base].head <= self.head[base + 1].head {
             base
         } else {
             base + 1
         };
         let old_head = if self.deep_slot_matches(slot, tag16) {
-            self.head[slot]
+            self.head[slot].head
         } else {
             u32::MAX
         };
-        let pslot = pos & self.mask;
-        if pslot >= self.prev.len() {
-            self.prev.resize(pslot + 1, u32::MAX);
+        self.head[slot] = TableSlot {
+            head: pos as u32,
+            key: tag16,
+            gen: self.current_gen,
+        };
+        Some(old_head)
+    }
+
+    fn insert_pos_deep(&mut self, pos: usize, off: usize, data: &[u8]) {
+        if let Some(old_head) = self.insert_pos_deep_hint(pos, off, data) {
+            let pslot = pos & self.mask;
+            if pslot >= self.prev.len() {
+                self.prev.resize(pslot + 1, u32::MAX);
+            }
+            self.prev[pslot] = old_head;
         }
-        self.prev[pslot] = old_head;
-        self.table_gen[slot] = self.current_gen;
-        self.head[slot] = pos as u32;
-        self.head_keys[slot] = tag16;
+    }
+
+    /// Linear pre-pass over one DP batch for the non-solid deep-key matcher:
+    /// records all short/mid/deep candidates for each position and updates the
+    /// persistent hash tables once per position. Takes the tables explicitly
+    /// so the caller can run it concurrently with chunk parsing (workers only
+    /// read hints/history/prev, never these tables).
+    #[allow(clippy::too_many_arguments)]
+    fn precompute_deep_tables(
+        head: &mut [TableSlot],
+        short_tab: &mut [TableSlot],
+        mid_tab: &mut [TableSlot],
+        current_gen: u32,
+        data: &[u8],
+        base: usize,
+        chunk_start: usize,
+        chunk_len: usize,
+        hints: &HintBuffer,
+        prof: &mut ProfileStats,
+    ) {
+        for i in 0..chunk_len {
+            let off = chunk_start + i;
+            let pos = base + off;
+            let mut short = [u32::MAX; 2];
+            let mut mid = [u32::MAX; 2];
+            let mut deep = u32::MAX;
+            let mut link = u32::MAX;
+            if off + 4 <= data.len() {
+                let can_insert = pos < u32::MAX as usize;
+                let key4 = u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+                if can_insert {
+                    prof.inc_hash_insert();
+                }
+
+                let sbase = short_key_bucket(key4);
+                let s0e = &short_tab[sbase];
+                let s1e = &short_tab[sbase + 1];
+                let s0 =
+                    s0e.gen == current_gen && s0e.head != u32::MAX && s0e.key == key4;
+                let s1 =
+                    s1e.gen == current_gen && s1e.head != u32::MAX && s1e.key == key4;
+                if s0 {
+                    short[0] = s0e.head;
+                }
+                if s1 {
+                    if short[0] == u32::MAX {
+                        short[0] = s1e.head;
+                    } else {
+                        short[1] = s1e.head;
+                    }
+                }
+                if can_insert {
+                    let s0_occ =
+                        s0e.gen == current_gen && s0e.head != u32::MAX;
+                    let s1_occ =
+                        s1e.gen == current_gen && s1e.head != u32::MAX;
+                    let sslot = if s0 {
+                        sbase
+                    } else if s1 {
+                        sbase + 1
+                    } else if !s0_occ {
+                        sbase
+                    } else if !s1_occ {
+                        sbase + 1
+                    } else if s0e.head <= s1e.head {
+                        sbase
+                    } else {
+                        sbase + 1
+                    };
+                    short_tab[sslot] = TableSlot {
+                        head: pos as u32,
+                        key: key4,
+                        gen: current_gen,
+                    };
+                }
+
+                if off + 8 <= data.len() {
+                    let key4_hi =
+                        u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap());
+                    let tag8 = hash_key8(key4, key4_hi);
+                    let mbase = mid_key_bucket(tag8);
+                    let m0e = &mid_tab[mbase];
+                    let m1e = &mid_tab[mbase + 1];
+                    let m0 =
+                        m0e.gen == current_gen && m0e.head != u32::MAX && m0e.key == tag8;
+                    let m1 =
+                        m1e.gen == current_gen && m1e.head != u32::MAX && m1e.key == tag8;
+                    if m0 {
+                        mid[0] = m0e.head;
+                    }
+                    if m1 {
+                        if mid[0] == u32::MAX {
+                            mid[0] = m1e.head;
+                        } else {
+                            mid[1] = m1e.head;
+                        }
+                    }
+                    if can_insert {
+                        let m0_occ =
+                            m0e.gen == current_gen && m0e.head != u32::MAX;
+                        let m1_occ =
+                            m1e.gen == current_gen && m1e.head != u32::MAX;
+                        let mslot = if m0 {
+                            mbase
+                        } else if m1 {
+                            mbase + 1
+                        } else if !m0_occ {
+                            mbase
+                        } else if !m1_occ {
+                            mbase + 1
+                        } else if m0e.head <= m1e.head {
+                            mbase
+                        } else {
+                            mbase + 1
+                        };
+                        mid_tab[mslot] = TableSlot {
+                            head: pos as u32,
+                            key: tag8,
+                            gen: current_gen,
+                        };
+                    }
+
+                    if off + 16 <= data.len() {
+                        let key4_2 =
+                            u32::from_le_bytes(data[off + 8..off + 12].try_into().unwrap());
+                        let key4_3 =
+                            u32::from_le_bytes(data[off + 12..off + 16].try_into().unwrap());
+                        let tag8b = hash_key8(key4_2, key4_3);
+                        let tag16 = hash_key8(tag8, tag8b);
+                        let dbase = long_key_bucket(tag16);
+                        let d0e = &head[dbase];
+                        let d1e = &head[dbase + 1];
+                        let d0 =
+                            d0e.gen == current_gen && d0e.head != u32::MAX && d0e.key == tag16;
+                        let d1 =
+                            d1e.gen == current_gen && d1e.head != u32::MAX && d1e.key == tag16;
+                        if d0 {
+                            deep = d0e.head;
+                        } else if d1 {
+                            deep = d1e.head;
+                        }
+                        if can_insert {
+                            let d0_occ =
+                                d0e.gen == current_gen && d0e.head != u32::MAX;
+                            let d1_occ =
+                                d1e.gen == current_gen && d1e.head != u32::MAX;
+                            let dslot = if d0 {
+                                dbase
+                            } else if d1 {
+                                dbase + 1
+                            } else if !d0_occ {
+                                dbase
+                            } else if !d1_occ {
+                                dbase + 1
+                            } else if d0e.head <= d1e.head {
+                                dbase
+                            } else {
+                                dbase + 1
+                            };
+                            if (dslot == dbase && d0) || (dslot == dbase + 1 && d1) {
+                                link = if dslot == dbase {
+                                    d0e.head
+                                } else {
+                                    d1e.head
+                                };
+                            }
+                            head[dslot] = TableSlot {
+                                head: pos as u32,
+                                key: tag16,
+                                gen: current_gen,
+                            };
+                        }
+                    }
+                }
+            }
+            hints.short_cands[i].store(pack_pair(short[0], short[1]), Ordering::Relaxed);
+            hints.mid_cands[i].store(pack_pair(mid[0], mid[1]), Ordering::Relaxed);
+            hints.deep_heads[i].store(deep, Ordering::Relaxed);
+            hints.deep_links[i].store(link, Ordering::Relaxed);
+        }
+    }
+
+    /// Bucket-partitioned parallel precompute: each worker owns a contiguous
+    /// range of hash buckets for each table (so table updates are race-free
+    /// and replay positions in order) and fills the candidate entries for its
+    /// buckets. Bucket indices are computed in a first parallel phase.
+    #[allow(clippy::too_many_arguments)]
+    fn precompute_deep_tables_parallel(
+        head: &mut [TableSlot],
+        short_tab: &mut [TableSlot],
+        mid_tab: &mut [TableSlot],
+        current_gen: u32,
+        data: &[u8],
+        base: usize,
+        chunk_start: usize,
+        chunk_len: usize,
+        hints: &HintBuffer,
+        pre: &PrecomputeScratch,
+        threads: usize,
+        prof: &mut ProfileStats,
+    ) {
+        let n_threads = threads.min(4);
+        if n_threads <= 1
+            || chunk_len < 64 * 1024
+            || head.len() < 8
+            || short_tab.len() < 8
+            || mid_tab.len() < 8
+        {
+            Self::precompute_deep_tables(
+                head,
+                short_tab,
+                mid_tab,
+                current_gen,
+                data,
+                base,
+                chunk_start,
+                chunk_len,
+                hints,
+                prof,
+            );
+            return;
+        }
+
+        // Count positions that would increment hash_inserts in the sequential
+        // pre-pass: off + 4 <= data.len() and pos < u32::MAX.
+        let off_lo = chunk_start;
+        let off_hi = chunk_start + chunk_len;
+        let valid_hi = off_hi
+            .min(data.len().saturating_sub(3))
+            .min((u32::MAX as usize).saturating_sub(base));
+        if valid_hi > off_lo {
+            prof.add_hash_insert((valid_hi - off_lo) as u64);
+        }
+
+        let short_buckets = short_tab.len() / 2;
+        let mid_buckets = mid_tab.len() / 2;
+        let deep_buckets = head.len() / 2;
+        let barrier = Barrier::new(n_threads);
+
+        std::thread::scope(|scope| {
+            let mut short_rem = &mut *short_tab;
+            let mut mid_rem = &mut *mid_tab;
+            let mut deep_rem = &mut *head;
+            for tid in 0..n_threads {
+                let sb_start = tid * short_buckets / n_threads;
+                let sb_end = (tid + 1) * short_buckets / n_threads;
+                let mb_start = tid * mid_buckets / n_threads;
+                let mb_end = (tid + 1) * mid_buckets / n_threads;
+                let db_start = tid * deep_buckets / n_threads;
+                let db_end = (tid + 1) * deep_buckets / n_threads;
+                let (sc, sr) = short_rem.split_at_mut(2 * (sb_end - sb_start));
+                short_rem = sr;
+                let (mc, mr) = mid_rem.split_at_mut(2 * (mb_end - mb_start));
+                mid_rem = mr;
+                let (dc, dr) = deep_rem.split_at_mut(2 * (db_end - db_start));
+                deep_rem = dr;
+                let pos_lo = tid * chunk_len / n_threads;
+                let pos_hi = (tid + 1) * chunk_len / n_threads;
+                let barrier_ref = &barrier;
+                scope.spawn(move || {
+                    // Phase 1: compute bucket indices and initialise hints.
+                    for i in pos_lo..pos_hi {
+                        let off = chunk_start + i;
+                        let mut sb = u32::MAX;
+                        let mut mb = u32::MAX;
+                        let mut db = u32::MAX;
+                        if off + 4 <= data.len() {
+                            let key4 =
+                                u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+                            sb = (short_key_bucket(key4) >> 1) as u32;
+                            if off + 8 <= data.len() {
+                                let key_hi =
+                                    u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap());
+                                let tag8 = hash_key8(key4, key_hi);
+                                mb = (mid_key_bucket(tag8) >> 1) as u32;
+                                if off + 16 <= data.len() {
+                                    let key4_2 = u32::from_le_bytes(
+                                        data[off + 8..off + 12].try_into().unwrap(),
+                                    );
+                                    let key4_3 = u32::from_le_bytes(
+                                        data[off + 12..off + 16].try_into().unwrap(),
+                                    );
+                                    let tag8b = hash_key8(key4_2, key4_3);
+                                    let tag16 = hash_key8(tag8, tag8b);
+                                    db = (long_key_bucket(tag16) >> 1) as u32;
+                                }
+                            }
+                        }
+                        pre.short_buckets[i].store(sb, Ordering::Release);
+                        pre.mid_buckets[i].store(mb, Ordering::Release);
+                        pre.deep_buckets[i].store(db, Ordering::Release);
+                        hints.short_cands[i].store(PACK_PAIR_MAX, Ordering::Relaxed);
+                        hints.mid_cands[i].store(PACK_PAIR_MAX, Ordering::Relaxed);
+                        hints.deep_heads[i].store(u32::MAX, Ordering::Relaxed);
+                        hints.deep_links[i].store(u32::MAX, Ordering::Relaxed);
+                    }
+                    barrier_ref.wait();
+
+                    // Phase 2: replay positions in order for owned buckets.
+                    for i in 0..chunk_len {
+                        let off = chunk_start + i;
+                        let pos = base + off;
+                        let sb = pre.short_buckets[i].load(Ordering::Acquire) as usize;
+                        let mb = pre.mid_buckets[i].load(Ordering::Acquire) as usize;
+                        let db = pre.deep_buckets[i].load(Ordering::Acquire) as usize;
+                        let own_s = sb != u32::MAX as usize && sb >= sb_start && sb < sb_end;
+                        let own_m = mb != u32::MAX as usize && mb >= mb_start && mb < mb_end;
+                        let own_d = db != u32::MAX as usize && db >= db_start && db < db_end;
+                        if !own_s && !own_m && !own_d {
+                            continue;
+                        }
+                        let can_insert = pos < u32::MAX as usize;
+                        let key4 = u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+
+                        if own_s {
+                            let lidx = (sb - sb_start) * 2;
+                            let e0 = sc[lidx];
+                            let e1 = sc[lidx + 1];
+                            let s0 =
+                                e0.gen == current_gen && e0.head != u32::MAX && e0.key == key4;
+                            let s1 =
+                                e1.gen == current_gen && e1.head != u32::MAX && e1.key == key4;
+                            let mut c0 = u32::MAX;
+                            let mut c1 = u32::MAX;
+                            if s0 {
+                                c0 = e0.head;
+                            }
+                            if s1 {
+                                if c0 == u32::MAX {
+                                    c0 = e1.head;
+                                } else {
+                                    c1 = e1.head;
+                                }
+                            }
+                            hints.short_cands[i]
+                                .store(pack_pair(c0, c1), Ordering::Relaxed);
+                            if can_insert {
+                                let s0_occ =
+                                    e0.gen == current_gen && e0.head != u32::MAX;
+                                let s1_occ =
+                                    e1.gen == current_gen && e1.head != u32::MAX;
+                                let slot_off = if s0 {
+                                    0
+                                } else if s1 {
+                                    1
+                                } else if !s0_occ {
+                                    0
+                                } else if !s1_occ {
+                                    1
+                                } else if e0.head <= e1.head {
+                                    0
+                                } else {
+                                    1
+                                };
+                                sc[lidx + slot_off] = TableSlot {
+                                    head: pos as u32,
+                                    key: key4,
+                                    gen: current_gen,
+                                };
+                            }
+                        }
+
+                        if own_m || own_d {
+                            let key_hi =
+                                u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap());
+                            let tag8 = hash_key8(key4, key_hi);
+                            if own_m {
+                                let lidx = (mb - mb_start) * 2;
+                                let e0 = mc[lidx];
+                                let e1 = mc[lidx + 1];
+                                let m0 =
+                                    e0.gen == current_gen && e0.head != u32::MAX && e0.key == tag8;
+                                let m1 =
+                                    e1.gen == current_gen && e1.head != u32::MAX && e1.key == tag8;
+                                let mut c0 = u32::MAX;
+                                let mut c1 = u32::MAX;
+                                if m0 {
+                                    c0 = e0.head;
+                                }
+                                if m1 {
+                                    if c0 == u32::MAX {
+                                        c0 = e1.head;
+                                    } else {
+                                        c1 = e1.head;
+                                    }
+                                }
+                                hints.mid_cands[i]
+                                    .store(pack_pair(c0, c1), Ordering::Relaxed);
+                                if can_insert {
+                                    let m0_occ =
+                                        e0.gen == current_gen && e0.head != u32::MAX;
+                                    let m1_occ =
+                                        e1.gen == current_gen && e1.head != u32::MAX;
+                                    let slot_off = if m0 {
+                                        0
+                                    } else if m1 {
+                                        1
+                                    } else if !m0_occ {
+                                        0
+                                    } else if !m1_occ {
+                                        1
+                                    } else if e0.head <= e1.head {
+                                        0
+                                    } else {
+                                        1
+                                    };
+                                    mc[lidx + slot_off] = TableSlot {
+                                        head: pos as u32,
+                                        key: tag8,
+                                        gen: current_gen,
+                                    };
+                                }
+                            }
+                            if own_d {
+                                let key4_2 = u32::from_le_bytes(
+                                    data[off + 8..off + 12].try_into().unwrap(),
+                                );
+                                let key4_3 = u32::from_le_bytes(
+                                    data[off + 12..off + 16].try_into().unwrap(),
+                                );
+                                let tag8b = hash_key8(key4_2, key4_3);
+                                let tag16 = hash_key8(tag8, tag8b);
+                                let lidx = (db - db_start) * 2;
+                                let e0 = dc[lidx];
+                                let e1 = dc[lidx + 1];
+                                let d0 =
+                                    e0.gen == current_gen && e0.head != u32::MAX && e0.key == tag16;
+                                let d1 =
+                                    e1.gen == current_gen && e1.head != u32::MAX && e1.key == tag16;
+                                let deep = if d0 {
+                                    e0.head
+                                } else if d1 {
+                                    e1.head
+                                } else {
+                                    u32::MAX
+                                };
+                                let mut link = u32::MAX;
+                                if can_insert {
+                                    let d0_occ =
+                                        e0.gen == current_gen && e0.head != u32::MAX;
+                                    let d1_occ =
+                                        e1.gen == current_gen && e1.head != u32::MAX;
+                                    let slot_off = if d0 {
+                                        0
+                                    } else if d1 {
+                                        1
+                                    } else if !d0_occ {
+                                        0
+                                    } else if !d1_occ {
+                                        1
+                                    } else if e0.head <= e1.head {
+                                        0
+                                    } else {
+                                        1
+                                    };
+                                    if (slot_off == 0 && d0) || (slot_off == 1 && d1) {
+                                        link = if slot_off == 0 { e0.head } else { e1.head };
+                                    }
+                                    dc[lidx + slot_off] = TableSlot {
+                                        head: pos as u32,
+                                        key: tag16,
+                                        gen: current_gen,
+                                    };
+                                }
+                                hints.deep_heads[i].store(deep, Ordering::Relaxed);
+                                hints.deep_links[i].store(link, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    /// Wrapper used by the sequential parser path.
+    fn precompute_deep_hints(
+        &mut self,
+        data: &[u8],
+        base: usize,
+        chunk_start: usize,
+        chunk_len: usize,
+        scratch: &mut ParseScratch,
+        prof: &mut ProfileStats,
+    ) {
+        Self::precompute_deep_tables(
+            &mut self.head,
+            &mut self.short_tab,
+            &mut self.mid_tab,
+            self.current_gen,
+            data,
+            base,
+            chunk_start,
+            chunk_len,
+            &scratch.hint_a,
+            prof,
+        );
     }
 
     fn insert_pos(&mut self, pos: usize, data: &[u8], base: usize) {
@@ -1492,6 +2066,7 @@ impl LzEncoder {
         if off + 4 > data.len() || pos >= u32::MAX as usize {
             return;
         }
+        self.profile.inc_hash_insert();
         if self.use_deep_key {
             self.insert_pos_deep(pos, off, data);
             return;
@@ -1507,13 +2082,13 @@ impl LzEncoder {
                 base_slot
             } else if !self.key_slot_occupied(base_slot + 1) {
                 base_slot + 1
-            } else if self.head[base_slot] <= self.head[base_slot + 1] {
+            } else if self.head[base_slot].head <= self.head[base_slot + 1].head {
                 base_slot
             } else {
                 base_slot + 1
             };
             let old_head = if self.key_slot_matches(slot, key) {
-                self.head[slot]
+                self.head[slot].head
             } else {
                 u32::MAX
             };
@@ -1522,15 +2097,17 @@ impl LzEncoder {
                 self.prev.resize(pslot + 1, u32::MAX);
             }
             self.prev[pslot] = old_head;
-            self.table_gen[slot] = self.current_gen;
-            self.head[slot] = pos as u32;
-            self.head_keys[slot] = key;
+            self.head[slot] = TableSlot {
+                head: pos as u32,
+                key,
+                gen: self.current_gen,
+            };
             return;
         }
         let h = hash4_u32(key);
-        let old_gen = self.table_gen[h];
+        let old_gen = self.head[h].gen;
         let old_head = if old_gen == self.current_gen {
-            self.head[h]
+            self.head[h].head
         } else {
             u32::MAX
         };
@@ -1554,8 +2131,8 @@ impl LzEncoder {
             }
         }
         self.prev[slot] = old_head;
-        self.table_gen[h] = self.current_gen;
-        self.head[h] = pos as u32;
+        self.head[h].head = pos as u32;
+        self.head[h].gen = self.current_gen;
     }
 
     #[inline]
@@ -1613,12 +2190,14 @@ impl LzEncoder {
         base: usize,
         reps: [u32; 4],
         effort: Effort,
+        prof: &mut ProfileStats,
     ) -> Option<LazyToken> {
         let max_len = (data.len() - i).min(MAX_MATCH);
         let mut best: Option<LazyToken> = None;
 
         if max_len >= 2 {
             for k in 0..4usize {
+                prof.inc_rep_check();
                 let dist = reps[k];
                 if dist == 0 || dist as usize > self.dict_size || dist as usize > global_cur {
                     continue;
@@ -1629,10 +2208,12 @@ impl LzEncoder {
                 {
                     continue;
                 }
+                prof.inc_match_len();
                 let l = self.match_len_from(p, data, i, base, 2, max_len);
                 if l < 2 {
                     continue;
                 }
+                prof.inc_rep_hit();
                 let cost = match_rep_cost(l as u32);
                 let score = l as i64 * COST_LITERAL as i64 - cost as i64;
                 if score > 0 && best.is_none_or(|b| score > b.score) {
@@ -1658,8 +2239,9 @@ impl LzEncoder {
                 self.table_head(key)
             } else {
                 let h = hash4_u32(key);
-                if self.table_gen[h] == self.current_gen {
-                    self.head[h]
+                let e = &self.head[h];
+                if e.gen == self.current_gen {
+                    e.head
                 } else {
                     u32::MAX
                 }
@@ -1668,12 +2250,14 @@ impl LzEncoder {
             let mut best_len = 0usize;
             let max_chain = effort.hash_depth.min(HASH_KEEP);
             while p != u32::MAX && checked < max_chain {
+                prof.inc_chain_step();
                 let pp = p as usize;
                 let dist = global_cur - pp;
                 if dist > self.dict_size {
                     break;
                 }
                 checked += 1;
+                prof.inc_classic_candidate();
                 if !self.use_key_table && self.history_key4(pp, data, base) != key {
                     p = self.prev_pos(pp);
                     continue;
@@ -1687,8 +2271,10 @@ impl LzEncoder {
                         continue;
                     }
                 }
+                prof.inc_match_len();
                 let l = self.match_len_from(pp, data, i, base, 4, max_len);
                 if l > best_len {
+                    prof.inc_classic_hit();
                     best_len = l;
                     let dist32 = dist as u32;
                     let min_len = 2 + distance_adjust(dist32) as usize;
@@ -1721,8 +2307,10 @@ impl LzEncoder {
         base: usize,
         sink: &mut SymbolSink<'_>,
         progress: Option<&dyn Fn(u64)>,
+        prof: &mut ProfileStats,
     ) {
         let len = data.len();
+        prof.add_positions(len as u64);
         let mut cur = 0usize;
         let mut inserted = 0usize;
         let mut last_progress = 0usize;
@@ -1738,15 +2326,23 @@ impl LzEncoder {
                 }
             }
             let reps = self.rep;
-            let mut token = self.best_lazy_token(data, cur, base + cur, base, reps, self.effort);
+            let mut token =
+                self.best_lazy_token(data, cur, base + cur, base, reps, self.effort, prof);
             if let Some(b) = token {
                 if b.len < self.effort.lazy_threshold && cur + 1 < len {
                     while inserted < cur + 1 {
                         self.insert_pos(base + inserted, data, base);
                         inserted += 1;
                     }
-                    if let Some(next) =
-                        self.best_lazy_token(data, cur + 1, base + cur + 1, base, reps, self.effort)
+                    if let Some(next) = self.best_lazy_token(
+                        data,
+                        cur + 1,
+                        base + cur + 1,
+                        base,
+                        reps,
+                        self.effort,
+                        prof,
+                    )
                     {
                         if next.len > b.len && next.score > b.score + 2 {
                             token = None;
@@ -1763,6 +2359,7 @@ impl LzEncoder {
                     }
                     self.rep[0] = dist;
                     self.last_len = t.len as u32;
+                    prof.inc_parser_symbol();
                     sink.emit(Sym::MatchRep {
                         k: t.k,
                         len: t.len as u32,
@@ -1775,6 +2372,7 @@ impl LzEncoder {
                     self.rep[1] = self.rep[0];
                     self.rep[0] = t.dist;
                     self.last_len = t.len as u32;
+                    prof.inc_parser_symbol();
                     sink.emit(Sym::MatchNew {
                         len: t.len as u32,
                         dist: t.dist,
@@ -1782,6 +2380,7 @@ impl LzEncoder {
                     cur += t.len;
                 }
                 _ => {
+                    prof.inc_parser_symbol();
                     sink.emit(Sym::Lit(data[cur]));
                     cur += 1;
                 }
@@ -1800,118 +2399,182 @@ impl LzEncoder {
         let _ = self.last_len;
     }
 
-    fn parse_optimal(
-        &mut self,
+    /// Parse one chunk using the precomputed deep-key hints and produce its
+    /// token list. Pure immutable access to the encoder tables; only `dp` and
+    /// `prof` are mutated, so chunks can run in parallel.
+    #[allow(clippy::too_many_arguments)]
+    fn parse_deep_chunk_tokens(
+        &self,
         data: &[u8],
         base: usize,
-        sink: &mut SymbolSink<'_>,
-        progress: Option<&dyn Fn(u64)>,
-    ) {
-        let len = data.len();
-        let mut choices = PackedChoices::new(len, self.dict_size);
-        let mut cost_ring = vec![u64::MAX / 4; PARSE_WINDOW];
-        let mut reps_ring = vec![[0u32; 4]; PARSE_WINDOW];
-        let mut choice_ring = vec![Choice::literal(0); PARSE_WINDOW];
-        cost_ring[0] = 0;
-        reps_ring[0] = self.rep;
+        chunk_start: usize,
+        chunk_len: usize,
+        batch_start_abs: usize,
+        batch_end_abs: usize,
+        short_cands: &[AtomicU64],
+        mid_cands: &[AtomicU64],
+        deep_heads: &[AtomicU32],
+        deep_links: &[AtomicU32],
+        hint_offset: usize,
+        dp: &mut DpScratch,
+        prof: &mut ProfileStats,
+    ) -> [u32; 4] {
+        if dp.costs.len() < chunk_len + 1 {
+            dp.costs.resize(chunk_len + 1, COST_INF);
+            dp.reps.resize(chunk_len + 1, [0u32; 4]);
+            dp.choices.resize(chunk_len + 1, Choice::literal(0));
+        }
+        dp.costs[..=chunk_len].fill(COST_INF);
+        dp.costs[0] = 0;
+        // Deep-key chunks start with fresh repeated distances so that the
+        // bitstream is identical whether chunks run sequentially or in
+        // parallel.
+        dp.reps[0] = [0u32; 4];
         let mut lens = [0usize; 8];
         let max_chain = self.effort.hash_depth.min(HASH_KEEP);
         let mut match_cache = MatchCache::new();
-        let mut last_progress = 0usize;
+        prof.add_positions(chunk_len as u64);
 
-        for i in 0..len {
-            let slot = i & PARSE_MASK;
-            let cur_cost = cost_ring[slot];
-            let cur_reps = reps_ring[slot];
-            let cur_choice = choice_ring[slot];
-            cost_ring[slot] = u64::MAX / 4;
-            if i > 0 {
-                choices.push(cur_choice);
-            }
-            if let Some(cb) = progress {
-                if i >= last_progress.saturating_add(65_536) {
-                    last_progress = i;
-                    cb(i as u64);
-                }
-            }
+        for i in 0..chunk_len {
+            let abs_i = chunk_start + i;
+            let hint_i = hint_offset + i;
+            let cur_cost = dp.costs[i];
+            let cur_reps = dp.reps[i];
+            let global_cur = base + abs_i;
 
             let lit_cost = cur_cost.saturating_add(COST_LITERAL);
-            let lit_idx = (i + 1) & PARSE_MASK;
-            if lit_cost < cost_ring[lit_idx] {
-                cost_ring[lit_idx] = lit_cost;
-                reps_ring[lit_idx] = cur_reps;
-                choice_ring[lit_idx] = Choice::literal(data[i]);
+            let lit_idx = i + 1;
+            if lit_cost < dp.costs[lit_idx] {
+                dp.costs[lit_idx] = lit_cost;
+                dp.reps[lit_idx] = cur_reps;
+                dp.choices[lit_idx] = Choice::literal(data[abs_i]);
+                prof.inc_literal_relax_update();
             }
 
-            let global_cur = base + i;
-            let max_len = (len - i).min(MAX_MATCH);
+            let max_len = (chunk_len - i).min(MAX_MATCH);
 
             if max_len >= 2 {
                 for k in 0..4usize {
+                    prof.inc_rep_check();
                     let dist = cur_reps[k];
-                    if dist == 0 || dist as usize > self.dict_size || dist as usize > global_cur {
-                        continue;
-                    }
-                    let p = global_cur - dist as usize;
-                    if self.history_byte(p, data, base) != data[i]
-                        || self.history_byte(p + 1, data, base) != data[i + 1]
+                    if dist == 0
+                        || dist as usize > self.dict_size
+                        || dist as usize > global_cur
                     {
                         continue;
                     }
+                    let p = global_cur - dist as usize;
+                    let cur2 = u16::from_le_bytes([data[abs_i], data[abs_i + 1]]);
+                    if !self.history_key2_eq(p, data, base, cur2) {
+                        continue;
+                    }
                     let cached = match_cache.lower_bound(dist, global_cur);
+                    if cached > 0 {
+                        prof.inc_cache_hit();
+                    }
                     let l = if cached >= max_len {
                         max_len
                     } else {
                         let start = cached.max(2);
-                        self.match_len_from(p, data, i, base, start, max_len)
+                        prof.inc_match_len();
+                        self.match_len_from(p, data, abs_i, base, start, max_len)
                     };
                     match_cache.record(dist, global_cur, l);
                     if l < 2 {
                         continue;
                     }
+                    prof.inc_rep_hit();
                     let mut next_reps = cur_reps;
                     for j in (1..=k).rev() {
                         next_reps[j] = next_reps[j - 1];
                     }
                     next_reps[0] = dist;
-                    let count = if self.use_deep_key {
-                        candidate_lengths_sparse(2, l, &mut lens)
-                    } else {
-                        candidate_lengths(2, l, &mut lens)
-                    };
+                    let count = candidate_lengths_rep(2, l, &mut lens);
                     for &match_len in &lens[..count] {
+                        prof.inc_rep_relax_iteration();
                         let cost = cur_cost.saturating_add(
                             COST_NC + length_extra_bits(match_len as u32) + COST_RC,
                         );
-                        let idx = (i + match_len) & PARSE_MASK;
-                        if cost < cost_ring[idx] {
-                            cost_ring[idx] = cost;
-                            reps_ring[idx] = next_reps;
-                            choice_ring[idx] = Choice {
+                        let idx = i + match_len;
+                        if cost < dp.costs[idx] {
+                            dp.costs[idx] = cost;
+                            dp.reps[idx] = next_reps;
+                            dp.choices[idx] = Choice {
                                 kind: 1,
                                 k: k as u8,
                                 len: match_len as u16,
                                 dist,
                             };
+                            prof.inc_rep_relax_update();
                         }
                     }
                 }
             }
 
-            if max_len >= 4 && i + 4 <= len {
-                let key = u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
-                if self.use_deep_key {
-                    // Short matches (typically 4..7 bytes) come from the small
-                    // exact 4-byte table with its two most recent candidates.
-                    let mut short_cands = self.short_candidates(key);
-                    if short_cands[0] != u32::MAX
-                        && short_cands[1] != u32::MAX
-                        && short_cands[0] < short_cands[1]
-                    {
-                        short_cands.swap(0, 1);
+            if max_len >= 4 {
+                let key = u32::from_le_bytes(data[abs_i..abs_i + 4].try_into().unwrap());
+                let mut short_cands = unpack_pair(short_cands[hint_i].load(Ordering::Relaxed));
+                if short_cands[0] != u32::MAX
+                    && short_cands[1] != u32::MAX
+                    && short_cands[0] < short_cands[1]
+                {
+                    short_cands.swap(0, 1);
+                }
+                let mut short_covered = 0usize;
+                for cand in short_cands {
+                    if cand == u32::MAX {
+                        continue;
                     }
-                    let mut short_covered = 0usize;
-                    for cand in short_cands {
+                    let pp = cand as usize;
+                    if pp >= global_cur {
+                        continue;
+                    }
+                    let dist = global_cur - pp;
+                    if dist > self.dict_size {
+                        continue;
+                    }
+                    prof.inc_short_candidate();
+                    prof.inc_match_len();
+                    let l = self.match_len_from(pp, data, abs_i, base, 4, max_len);
+                    if l < 4 || l <= short_covered {
+                        continue;
+                    }
+                    prof.inc_short_hit();
+                    let dist32 = dist as u32;
+                    let min_len = 2 + distance_adjust(dist32) as usize;
+                    let lo = (short_covered + 1).max(min_len).max(4);
+                    if lo <= l {
+                        relax_new_match(
+                            cur_cost,
+                            cur_reps,
+                            i,
+                            dist32,
+                            l,
+                            lo,
+                            &mut dp.costs,
+                            &mut dp.reps,
+                            &mut dp.choices,
+                            &mut lens,
+                            true,
+                            prof,
+                        );
+                    }
+                    short_covered = l;
+                }
+                if max_len >= 8 {
+                    let key_hi = u32::from_le_bytes(
+                        data[abs_i + 4..abs_i + 8].try_into().unwrap(),
+                    );
+                    let mut mid_cands = unpack_pair(mid_cands[hint_i].load(Ordering::Relaxed));
+                    if mid_cands[0] != u32::MAX
+                        && mid_cands[1] != u32::MAX
+                        && mid_cands[0] < mid_cands[1]
+                    {
+                        mid_cands.swap(0, 1);
+                    }
+                    let mut mid_covered = 0usize;
+                    let cur8 = key as u64 | ((key_hi as u64) << 32);
+                    for cand in mid_cands {
                         if cand == u32::MAX {
                             continue;
                         }
@@ -1923,13 +2586,19 @@ impl LzEncoder {
                         if dist > self.dict_size {
                             continue;
                         }
-                        let l = self.match_len_from(pp, data, i, base, 4, max_len);
-                        if l < 4 || l <= short_covered {
+                        if !self.history_key8_eq(pp, data, base, cur8) {
                             continue;
                         }
+                        prof.inc_mid_candidate();
+                        prof.inc_match_len();
+                        let l = self.match_len_from(pp, data, abs_i, base, 8, max_len);
+                        if l < 8 || l <= mid_covered {
+                            continue;
+                        }
+                        prof.inc_mid_hit();
                         let dist32 = dist as u32;
                         let min_len = 2 + distance_adjust(dist32) as usize;
-                        let lo = (short_covered + 1).max(min_len).max(4);
+                        let lo = (mid_covered + 1).max(min_len).max(4);
                         if lo <= l {
                             relax_new_match(
                                 cur_cost,
@@ -1938,244 +2607,120 @@ impl LzEncoder {
                                 dist32,
                                 l,
                                 lo,
-                                &mut cost_ring,
-                                &mut reps_ring,
-                                &mut choice_ring,
+                                &mut dp.costs,
+                                &mut dp.reps,
+                                &mut dp.choices,
                                 &mut lens,
                                 true,
+                                prof,
                             );
                         }
-                        short_covered = l;
+                        mid_covered = l;
                     }
-                    if max_len >= 8 && i + 8 <= len {
-                        let key_hi = u32::from_le_bytes(data[i + 4..i + 8].try_into().unwrap());
-                        let tag8 = hash_key8(key, key_hi);
-                        // Mid matches (8..15 bytes) use the small 8-byte-key
-                        // table with its two most recent candidates.
-                        let mut mid_cands = self.mid_candidates(tag8);
-                        if mid_cands[0] != u32::MAX
-                            && mid_cands[1] != u32::MAX
-                            && mid_cands[0] < mid_cands[1]
-                        {
-                            mid_cands.swap(0, 1);
-                        }
-                        let mut mid_covered = 0usize;
-                        for cand in mid_cands {
-                            if cand == u32::MAX {
-                                continue;
+                    if max_len >= 16 {
+                        let key4_2 = u32::from_le_bytes(
+                            data[abs_i + 8..abs_i + 12].try_into().unwrap(),
+                        );
+                        let key4_3 = u32::from_le_bytes(
+                            data[abs_i + 12..abs_i + 16].try_into().unwrap(),
+                        );
+                        let key16 = key as u128
+                            | ((key_hi as u128) << 32)
+                            | ((key4_2 as u128) << 64)
+                            | ((key4_3 as u128) << 96);
+                        let mut p = deep_heads[hint_i].load(Ordering::Relaxed);
+                        let mut checked = 0usize;
+                        let mut covered = 0usize;
+                        while p != u32::MAX && checked < max_chain {
+                            prof.inc_chain_step();
+                            if covered >= max_len {
+                                break;
                             }
-                            let pp = cand as usize;
-                            if pp >= global_cur {
-                                continue;
-                            }
+                            let pp = p as usize;
                             let dist = global_cur - pp;
                             if dist > self.dict_size {
-                                continue;
+                                break;
                             }
-                            if self.history_key4(pp, data, base) != key
-                                || self.history_key4(pp + 4, data, base) != key_hi
-                            {
-                                continue;
-                            }
-                            let l = self.match_len_from(pp, data, i, base, 8, max_len);
-                            if l < 8 || l <= mid_covered {
+                            checked += 1;
+                            prof.inc_deep_candidate();
+                            if !self.history_key16_eq(pp, data, base, key16) {
+                                p = if pp >= batch_start_abs && pp < batch_end_abs {
+                                    deep_links[pp - batch_start_abs].load(Ordering::Relaxed)
+                                } else {
+                                    self.prev_pos(pp)
+                                };
                                 continue;
                             }
                             let dist32 = dist as u32;
-                            let min_len = 2 + distance_adjust(dist32) as usize;
-                            let lo = (mid_covered + 1).max(min_len).max(4);
-                            if lo <= l {
-                                relax_new_match(
-                                    cur_cost,
-                                    cur_reps,
-                                    i,
-                                    dist32,
-                                    l,
-                                    lo,
-                                    &mut cost_ring,
-                                    &mut reps_ring,
-                                    &mut choice_ring,
-                                    &mut lens,
-                                    true,
-                                );
+                            let cached = match_cache.lower_bound(dist32, global_cur);
+                            if cached > 0 {
+                                prof.inc_cache_hit();
                             }
-                            mid_covered = l;
-                        }
-                        // Long matches (16+ bytes) traverse the deep 16-byte-key
-                        // chain, which is much shorter than a 4-byte chain.
-                        if max_len >= 16 && i + 16 <= len {
-                            let key4_2 =
-                                u32::from_le_bytes(data[i + 8..i + 12].try_into().unwrap());
-                            let key4_3 =
-                                u32::from_le_bytes(data[i + 12..i + 16].try_into().unwrap());
-                            let tag8b = hash_key8(key4_2, key4_3);
-                            let tag16 = hash_key8(tag8, tag8b);
-                            let mut p = self.deep_table_head(tag16);
-                            let mut checked = 0usize;
-                            let mut covered = 0usize;
-                            while p != u32::MAX && checked < max_chain {
-                                if covered >= max_len {
-                                    break;
-                                }
-                                let pp = p as usize;
-                                let dist = global_cur - pp;
-                                if dist > self.dict_size {
-                                    break;
-                                }
-                                checked += 1;
-                                if self.history_key4(pp, data, base) != key
-                                    || self.history_key4(pp + 4, data, base) != key_hi
-                                    || self.history_key4(pp + 8, data, base) != key4_2
-                                    || self.history_key4(pp + 12, data, base) != key4_3
-                                {
-                                    p = self.prev_pos(pp);
-                                    continue;
-                                }
-                                let dist32 = dist as u32;
-                                let cached = match_cache.lower_bound(dist32, global_cur);
-                                if cached > 0 {}
-                                let can_beat = if covered >= 16 && cached <= covered {
-                                    self.history_byte(pp + covered, data, base) == data[i + covered]
-                                } else {
-                                    true
-                                };
-                                if can_beat {
-                                    let l = if cached >= max_len {
-                                        max_len
-                                    } else {
-                                        let start = cached.max(16);
-                                        let r =
-                                            self.match_len_from(pp, data, i, base, start, max_len);
-                                        r
-                                    };
-                                    match_cache.record(dist32, global_cur, l);
-                                    if l > covered {
-                                        let min_len = 2 + distance_adjust(dist32) as usize;
-                                        let lo = (covered + 1).max(min_len);
-                                        if lo <= l {
-                                            relax_new_match(
-                                                cur_cost,
-                                                cur_reps,
-                                                i,
-                                                dist32,
-                                                l,
-                                                lo,
-                                                &mut cost_ring,
-                                                &mut reps_ring,
-                                                &mut choice_ring,
-                                                &mut lens,
-                                                true,
-                                            );
-                                        }
-                                        covered = l;
-                                    }
-                                    if l >= max_len {
-                                        break;
-                                    }
-                                }
-                                if covered >= self.effort.nice_len
-                                    || (checked >= self.effort.soft_depth && covered >= 8)
-                                {
-                                    break;
-                                }
-                                p = self.prev_pos(pp);
-                            }
-                        }
-                    }
-                } else {
-                    let mut p = if self.use_key_table {
-                        self.table_head(key)
-                    } else {
-                        let h = hash4_u32(key);
-                        if self.table_gen[h] == self.current_gen {
-                            self.head[h]
-                        } else {
-                            u32::MAX
-                        }
-                    };
-                    let mut checked = 0usize;
-                    let mut covered = 0usize;
-                    while p != u32::MAX && checked < max_chain {
-                        if covered >= max_len {
-                            break;
-                        }
-                        let pp = p as usize;
-                        let dist = global_cur - pp;
-                        if dist > self.dict_size {
-                            break;
-                        }
-                        checked += 1;
-                        if !self.use_key_table && self.history_key4(pp, data, base) != key {
-                            p = self.prev_pos(pp);
-                            continue;
-                        }
-                        let dist32 = dist as u32;
-                        let cached = match_cache.lower_bound(dist32, global_cur);
-                        let can_beat = if covered >= 4 && cached <= covered {
-                            self.history_byte(pp + covered, data, base) == data[i + covered]
-                        } else {
-                            true
-                        };
-                        if can_beat {
-                            let l = if cached >= max_len {
-                                max_len
+                            let can_beat = if covered >= 16 && cached <= covered {
+                                self.history_byte(pp + covered, data, base)
+                                    == data[abs_i + covered]
                             } else {
-                                let start = cached.max(4);
-                                let r = self.match_len_from(pp, data, i, base, start, max_len);
-                                r
+                                true
                             };
-                            match_cache.record(dist32, global_cur, l);
-                            if l > covered {
-                                let min_len = 2 + distance_adjust(dist32) as usize;
-                                let lo = (covered + 1).max(min_len);
-                                if lo <= l {
-                                    relax_new_match(
-                                        cur_cost,
-                                        cur_reps,
-                                        i,
-                                        dist32,
-                                        l,
-                                        lo,
-                                        &mut cost_ring,
-                                        &mut reps_ring,
-                                        &mut choice_ring,
-                                        &mut lens,
-                                        false,
-                                    );
+                            if can_beat {
+                                let l = if cached >= max_len {
+                                    max_len
+                                } else {
+                                    let start = cached.max(16);
+                                    prof.inc_match_len();
+                                    self.match_len_from(pp, data, abs_i, base, start, max_len)
+                                };
+                                match_cache.record(dist32, global_cur, l);
+                                if l > covered {
+                                    prof.inc_deep_hit();
+                                    let min_len = 2 + distance_adjust(dist32) as usize;
+                                    let lo = (covered + 1).max(min_len);
+                                    if lo <= l {
+                                        relax_new_match(
+                                            cur_cost,
+                                            cur_reps,
+                                            i,
+                                            dist32,
+                                            l,
+                                            lo,
+                                            &mut dp.costs,
+                                            &mut dp.reps,
+                                            &mut dp.choices,
+                                            &mut lens,
+                                            true,
+                                            prof,
+                                        );
+                                    }
+                                    covered = l;
                                 }
-                                covered = l;
+                                if l >= max_len {
+                                    break;
+                                }
                             }
-                            if l >= max_len {
+                            if covered >= 24 || (checked >= 16 && covered >= 8) {
                                 break;
                             }
+                            p = if pp >= batch_start_abs && pp < batch_end_abs {
+                                deep_links[pp - batch_start_abs].load(Ordering::Relaxed)
+                            } else {
+                                self.prev_pos(pp)
+                            };
                         }
-                        if covered >= self.effort.nice_len
-                            || (checked >= self.effort.soft_depth && covered >= 8)
-                        {
-                            break;
-                        }
-                        p = self.prev_pos(pp);
                     }
                 }
             }
-
-            self.insert_pos(global_cur, data, base);
         }
 
-        let final_slot = len & PARSE_MASK;
-        choices.push(choice_ring[final_slot]);
-        self.rep = reps_ring[final_slot];
-        if let Some(cb) = progress {
-            if last_progress != len {
-                cb(len as u64);
-            }
+        let final_rep = dp.reps[chunk_len];
+        let needed_bits = (chunk_len + 8) / 8;
+        if dp.path_bits.len() < needed_bits {
+            dp.path_bits.resize(needed_bits, 0);
         }
-
-        let mut path_bits = vec![0u8; (len + 8) / 8];
-        let mut pos = len;
+        dp.path_bits[..needed_bits].fill(0);
+        let mut pos = chunk_len;
         while pos > 0 {
-            let choice = choices.get(pos - 1);
-            path_bits[pos >> 3] |= 1u8 << (pos & 7);
+            let choice = dp.choices[pos];
+            dp.path_bits[pos >> 3] |= 1u8 << (pos & 7);
             match choice.kind {
                 0 => pos -= 1,
                 1 | 2 => {
@@ -2186,11 +2731,12 @@ impl LzEncoder {
                 _ => unreachable!("invalid parser choice"),
             }
         }
-        for pos in 1..=len {
-            if path_bits[pos >> 3] & (1u8 << (pos & 7)) == 0 {
+        dp.tokens.clear();
+        for pos in 1..=chunk_len {
+            if dp.path_bits[pos >> 3] & (1u8 << (pos & 7)) == 0 {
                 continue;
             }
-            let choice = choices.get(pos - 1);
+            let choice = dp.choices[pos];
             let sym = match choice.kind {
                 0 => Sym::Lit(choice.k),
                 1 => Sym::MatchRep {
@@ -2203,7 +2749,845 @@ impl LzEncoder {
                 },
                 _ => unreachable!("invalid parser choice"),
             };
-            sink.emit(sym);
+            prof.inc_parser_symbol();
+            dp.tokens.push(sym);
+        }
+        final_rep
+    }
+
+    /// Chunked deep-key optimal parser.
+    fn parse_optimal_deep(
+        &mut self,
+        data: &[u8],
+        base: usize,
+        sink: &mut SymbolSink<'_>,
+        progress: Option<&dyn Fn(u64)>,
+        prof: &mut ProfileStats,
+    ) {
+        let len = data.len();
+        let threads = if self.threads > 1 && len > PARSE_CHUNK_SIZE {
+            self.threads.min(MAX_PARALLEL_CHUNKS)
+        } else {
+            1
+        };
+        if threads <= 1 {
+            self.parse_optimal_deep_sequential(data, base, sink, progress, prof);
+        } else {
+            self.parse_optimal_deep_pipelined(data, base, sink, progress, prof, threads);
+        }
+    }
+
+    fn parse_optimal_deep_sequential(
+        &mut self,
+        data: &[u8],
+        base: usize,
+        sink: &mut SymbolSink<'_>,
+        progress: Option<&dyn Fn(u64)>,
+        prof: &mut ProfileStats,
+    ) {
+        let len = data.len();
+        let mut scratch = std::mem::take(&mut self.parse_scratch);
+        let mut chunk_start = 0usize;
+        let mut last_progress = 0usize;
+        while chunk_start < len {
+            let chunk_len = (len - chunk_start).min(PARSE_CHUNK_SIZE);
+            scratch.hint_a.ensure_len(chunk_len);
+            if scratch.dp_pool.is_empty() {
+                scratch.dp_pool.push(DpScratch::default());
+            }
+            let t_hints = prof_now();
+            self.precompute_deep_hints(
+                data,
+                base,
+                chunk_start,
+                chunk_len,
+                &mut scratch,
+                prof,
+            );
+            prof.add_precompute_ns(prof_elapsed_ns(t_hints));
+
+            let batch_start_abs = base + chunk_start;
+            let batch_end_abs = batch_start_abs + chunk_len;
+            let t_parse = prof_now();
+            let ParseScratch {
+                hint_a, dp_pool, ..
+            } = &mut scratch;
+            let mut wp = ProfileStats::default();
+            let final_rep = self.parse_deep_chunk_tokens(
+                data,
+                base,
+                chunk_start,
+                chunk_len,
+                batch_start_abs,
+                batch_end_abs,
+                &hint_a.short_cands,
+                &hint_a.mid_cands,
+                &hint_a.deep_heads,
+                &hint_a.deep_links,
+                0,
+                &mut dp_pool[0],
+                &mut wp,
+            );
+            prof.add_parse_loop_ns(prof_elapsed_ns(t_parse));
+
+            let t_emit = prof_now();
+            prof.merge(&wp);
+            let tokens = &mut scratch.dp_pool[0].tokens;
+            for &sym in tokens.iter() {
+                sink.emit(sym);
+            }
+            tokens.clear();
+            self.rep = final_rep;
+            prof.add_parse_emit_ns(prof_elapsed_ns(t_emit));
+
+            for i in 0..chunk_len {
+                let off = chunk_start + i;
+                let pos = base + off;
+                if pos < u32::MAX as usize && off + 16 <= len {
+                    let pslot = pos & self.mask;
+                    if pslot >= self.prev.len() {
+                        self.prev.resize(pslot + 1, u32::MAX);
+                    }
+                    self.prev[pslot] = scratch.hint_a.deep_links[i].load(Ordering::Relaxed);
+                }
+            }
+            chunk_start += chunk_len;
+            if let Some(cb) = progress {
+                if chunk_start >= last_progress.saturating_add(65_536) {
+                    last_progress = chunk_start;
+                    cb(chunk_start as u64);
+                }
+            }
+        }
+        self.parse_scratch = scratch;
+        if let Some(cb) = progress {
+            if last_progress != len {
+                cb(len as u64);
+            }
+        }
+        self.last_len = 0;
+    }
+
+    fn parse_optimal_deep_pipelined(
+        &mut self,
+        data: &[u8],
+        base: usize,
+        sink: &mut SymbolSink<'_>,
+        progress: Option<&dyn Fn(u64)>,
+        prof: &mut ProfileStats,
+        threads: usize,
+    ) {
+        let len = data.len();
+        let mut scratch = std::mem::take(&mut self.parse_scratch);
+        let batch_cap = threads.saturating_mul(PARSE_CHUNK_SIZE);
+        let mut chunk_start = 0usize;
+        let mut last_progress = 0usize;
+        let mut cur_buf = 0u8;
+        let cur_gen = self.current_gen;
+
+        // Precompute the first batch before entering the pipeline loop.
+        let first_bytes = len.min(batch_cap);
+        scratch.hint_a.ensure_len(first_bytes);
+        scratch.pre.ensure_len(len.min(batch_cap));
+        let t_hints = prof_now();
+        Self::precompute_deep_tables_parallel(
+            &mut self.head,
+            &mut self.short_tab,
+            &mut self.mid_tab,
+            cur_gen,
+            data,
+            base,
+            0,
+            first_bytes,
+            &scratch.hint_a,
+            &scratch.pre,
+            threads,
+            prof,
+        );
+        prof.add_precompute_ns(prof_elapsed_ns(t_hints));
+
+        while chunk_start < len {
+            let batch_bytes = (len - chunk_start).min(batch_cap);
+            let n_chunks = (batch_bytes + PARSE_CHUNK_SIZE - 1) / PARSE_CHUNK_SIZE;
+            let next_start = chunk_start + batch_bytes;
+            let next_bytes = if next_start < len {
+                (len - next_start).min(batch_cap)
+            } else {
+                0
+            };
+            if scratch.dp_pool.len() < n_chunks {
+                scratch.dp_pool.resize_with(n_chunks, DpScratch::default);
+            }
+            if next_bytes > 0 {
+                if cur_buf == 0 {
+                    scratch.hint_b.ensure_len(next_bytes);
+                } else {
+                    scratch.hint_a.ensure_len(next_bytes);
+                }
+            }
+
+            let batch_start_abs = base + chunk_start;
+            let batch_end_abs = batch_start_abs + batch_bytes;
+
+            // Move the hash tables out of `self` so chunk workers can keep an
+            // immutable borrow of the matcher state while the main thread
+            // updates the tables for the next batch.
+            let mut head = std::mem::take(&mut self.head);
+            let mut short_tab = std::mem::take(&mut self.short_tab);
+            let mut mid_tab = std::mem::take(&mut self.mid_tab);
+
+            let t_parse = prof_now();
+            let results: Vec<(ProfileStats, [u32; 4])> = {
+                let ParseScratch {
+                    hint_a,
+                    hint_b,
+                    dp_pool,
+                    pre,
+                    ..
+                } = &mut scratch;
+                let hint_a_ref: &HintBuffer = hint_a;
+                let hint_b_ref: &HintBuffer = hint_b;
+                let (cur_hint, next_hint): (&HintBuffer, &HintBuffer) = if cur_buf == 0 {
+                    (hint_a_ref, hint_b_ref)
+                } else {
+                    (hint_b_ref, hint_a_ref)
+                };
+                let pre_ref: &PrecomputeScratch = pre;
+                let s_short: &[AtomicU64] = &cur_hint.short_cands;
+                let s_mid: &[AtomicU64] = &cur_hint.mid_cands;
+                let s_heads: &[AtomicU32] = &cur_hint.deep_heads;
+                let s_links: &[AtomicU32] = &cur_hint.deep_links;
+                let enc: &LzEncoder = &*self;
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = dp_pool
+                        .iter_mut()
+                        .take(n_chunks)
+                        .enumerate()
+                        .map(|(ci, dp)| {
+                            let cs = chunk_start + ci * PARSE_CHUNK_SIZE;
+                            let cl = (batch_bytes - ci * PARSE_CHUNK_SIZE)
+                                .min(PARSE_CHUNK_SIZE);
+                            let hint_off = ci * PARSE_CHUNK_SIZE;
+                            scope.spawn(move || {
+                                let mut wp = ProfileStats::default();
+                                let frep = enc.parse_deep_chunk_tokens(
+                                    data,
+                                    base,
+                                    cs,
+                                    cl,
+                                    batch_start_abs,
+                                    batch_end_abs,
+                                    s_short,
+                                    s_mid,
+                                    s_heads,
+                                    s_links,
+                                    hint_off,
+                                    dp,
+                                    &mut wp,
+                                );
+                                (wp, frep)
+                            })
+                        })
+                        .collect();
+                    // Overlap: precompute the next batch while workers parse
+                    // the current one.
+                    if next_bytes > 0 {
+                        let t_hints = prof_now();
+                        Self::precompute_deep_tables_parallel(
+                            &mut head,
+                            &mut short_tab,
+                            &mut mid_tab,
+                            cur_gen,
+                            data,
+                            base,
+                            next_start,
+                            next_bytes,
+                            next_hint,
+                            pre_ref,
+                            threads,
+                            prof,
+                        );
+                        prof.add_precompute_ns(prof_elapsed_ns(t_hints));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("chunk parse worker panicked"))
+                        .collect()
+                })
+            };
+            prof.add_parse_loop_ns(prof_elapsed_ns(t_parse));
+
+            self.head = head;
+            self.short_tab = short_tab;
+            self.mid_tab = mid_tab;
+
+            let t_emit = prof_now();
+            for (ci, (wp, final_rep)) in results.into_iter().enumerate() {
+                prof.merge(&wp);
+                let tokens = &mut scratch.dp_pool[ci].tokens;
+                for &sym in tokens.iter() {
+                    sink.emit(sym);
+                }
+                tokens.clear();
+                self.rep = final_rep;
+            }
+            prof.add_parse_emit_ns(prof_elapsed_ns(t_emit));
+
+            let cur_hints = if cur_buf == 0 {
+                &scratch.hint_a
+            } else {
+                &scratch.hint_b
+            };
+            for i in 0..batch_bytes {
+                let off = chunk_start + i;
+                let pos = base + off;
+                if pos < u32::MAX as usize && off + 16 <= len {
+                    let pslot = pos & self.mask;
+                    if pslot >= self.prev.len() {
+                        self.prev.resize(pslot + 1, u32::MAX);
+                    }
+                    self.prev[pslot] = cur_hints.deep_links[i].load(Ordering::Relaxed);
+                }
+            }
+
+            cur_buf ^= 1;
+            chunk_start = next_start;
+            if let Some(cb) = progress {
+                if chunk_start >= last_progress.saturating_add(65_536) {
+                    last_progress = chunk_start;
+                    cb(chunk_start as u64);
+                }
+            }
+        }
+
+        self.parse_scratch = scratch;
+        if let Some(cb) = progress {
+            if last_progress != len {
+                cb(len as u64);
+            }
+        }
+        self.last_len = 0;
+    }
+
+    fn parse_optimal(
+        &mut self,
+        data: &[u8],
+        base: usize,
+        sink: &mut SymbolSink<'_>,
+        progress: Option<&dyn Fn(u64)>,
+        prof: &mut ProfileStats,
+    ) {
+        let len = data.len();
+        if self.use_deep_key {
+            return self.parse_optimal_deep(data, base, sink, progress, prof);
+        }
+        prof.add_positions(len as u64);
+        let mut scratch = std::mem::take(&mut self.parse_scratch);
+        let mut lens = [0usize; 8];
+        let max_chain = self.effort.hash_depth.min(HASH_KEEP);
+        let mut match_cache = MatchCache::new();
+        let mut last_progress = 0usize;
+
+        let mut chunk_start = 0usize;
+        while chunk_start < len {
+            let chunk_len = (len - chunk_start).min(PARSE_CHUNK_SIZE);
+
+            if scratch.costs.len() < chunk_len + 1 {
+                scratch.costs.resize(chunk_len + 1, COST_INF);
+                scratch.reps.resize(chunk_len + 1, [0u32; 4]);
+                scratch.choices.resize(chunk_len + 1, Choice::literal(0));
+            }
+            scratch.costs[..=chunk_len].fill(COST_INF);
+            scratch.costs[0] = 0;
+            scratch.reps[0] = if self.use_deep_key { [0u32; 4] } else { self.rep };
+            if self.use_deep_key {
+                if scratch.short_cands.len() < chunk_len {
+                    scratch.short_cands.resize(chunk_len, [u32::MAX; 2]);
+                    scratch.mid_cands.resize(chunk_len, [u32::MAX; 2]);
+                    scratch.deep_heads.resize(chunk_len, u32::MAX);
+                    scratch.deep_links.resize(chunk_len, u32::MAX);
+                }
+                let t_hints = prof_now();
+                self.precompute_deep_hints(
+                    data,
+                    base,
+                    chunk_start,
+                    chunk_len,
+                    &mut scratch,
+                    prof,
+                );
+                prof.add_precompute_ns(prof_elapsed_ns(t_hints));
+            }
+
+            let region_start_abs = base + chunk_start;
+            let region_end_abs = region_start_abs + chunk_len;
+            let t_loop = prof_now();
+            for i in 0..chunk_len {
+                let abs_i = chunk_start + i;
+                let cur_cost = scratch.costs[i];
+                let cur_reps = scratch.reps[i];
+                let global_cur = base + abs_i;
+
+                let lit_cost = cur_cost.saturating_add(COST_LITERAL);
+                let lit_idx = i + 1;
+                if lit_cost < scratch.costs[lit_idx] {
+                    scratch.costs[lit_idx] = lit_cost;
+                    scratch.reps[lit_idx] = cur_reps;
+                    scratch.choices[lit_idx] = Choice::literal(data[abs_i]);
+                    prof.inc_literal_relax_update();
+                }
+
+                let max_len = (chunk_len - i).min(MAX_MATCH);
+
+                if max_len >= 2 {
+                    for k in 0..4usize {
+                        prof.inc_rep_check();
+                        let dist = cur_reps[k];
+                        if dist == 0
+                            || dist as usize > self.dict_size
+                            || dist as usize > global_cur
+                        {
+                            continue;
+                        }
+                        let p = global_cur - dist as usize;
+                        let cur2 = u16::from_le_bytes([data[abs_i], data[abs_i + 1]]);
+                        if !self.history_key2_eq(p, data, base, cur2) {
+                            continue;
+                        }
+                        let cached = match_cache.lower_bound(dist, global_cur);
+                        if cached > 0 {
+                            prof.inc_cache_hit();
+                        }
+                        let l = if cached >= max_len {
+                            max_len
+                        } else {
+                            let start = cached.max(2);
+                            prof.inc_match_len();
+                            self.match_len_from(p, data, abs_i, base, start, max_len)
+                        };
+                        match_cache.record(dist, global_cur, l);
+                        if l < 2 {
+                            continue;
+                        }
+                        prof.inc_rep_hit();
+                        let mut next_reps = cur_reps;
+                        for j in (1..=k).rev() {
+                            next_reps[j] = next_reps[j - 1];
+                        }
+                        next_reps[0] = dist;
+                        let count = if self.use_deep_key {
+                            candidate_lengths_sparse(2, l, &mut lens)
+                        } else {
+                            candidate_lengths(2, l, &mut lens)
+                        };
+                        for &match_len in &lens[..count] {
+                            prof.inc_rep_relax_iteration();
+                            let cost = cur_cost.saturating_add(
+                                COST_NC + length_extra_bits(match_len as u32) + COST_RC,
+                            );
+                            let idx = i + match_len;
+                            if cost < scratch.costs[idx] {
+                                scratch.costs[idx] = cost;
+                                scratch.reps[idx] = next_reps;
+                                scratch.choices[idx] = Choice {
+                                    kind: 1,
+                                    k: k as u8,
+                                    len: match_len as u16,
+                                    dist,
+                                };
+                                prof.inc_rep_relax_update();
+                            }
+                        }
+                    }
+                }
+
+                if max_len >= 4 {
+                    let key =
+                        u32::from_le_bytes(data[abs_i..abs_i + 4].try_into().unwrap());
+                    if self.use_deep_key {
+                        // Short matches (typically 4..7 bytes) come from the small
+                        // exact 4-byte table with its two most recent candidates.
+                        let mut short_cands = scratch.short_cands[i];
+                        if short_cands[0] != u32::MAX
+                            && short_cands[1] != u32::MAX
+                            && short_cands[0] < short_cands[1]
+                        {
+                            short_cands.swap(0, 1);
+                        }
+                        let mut short_covered = 0usize;
+                        for cand in short_cands {
+                            if cand == u32::MAX {
+                                continue;
+                            }
+                            let pp = cand as usize;
+                            if pp >= global_cur {
+                                continue;
+                            }
+                            let dist = global_cur - pp;
+                            if dist > self.dict_size {
+                                continue;
+                            }
+                            prof.inc_short_candidate();
+                            prof.inc_match_len();
+                            let l =
+                                self.match_len_from(pp, data, abs_i, base, 4, max_len);
+                            if l < 4 || l <= short_covered {
+                                continue;
+                            }
+                            prof.inc_short_hit();
+                            let dist32 = dist as u32;
+                            let min_len = 2 + distance_adjust(dist32) as usize;
+                            let lo = (short_covered + 1).max(min_len).max(4);
+                            if lo <= l {
+                                relax_new_match(
+                                    cur_cost,
+                                    cur_reps,
+                                    i,
+                                    dist32,
+                                    l,
+                                    lo,
+                                    &mut scratch.costs,
+                                    &mut scratch.reps,
+                                    &mut scratch.choices,
+                                    &mut lens,
+                                    true,
+                                    prof,
+                                );
+                            }
+                            short_covered = l;
+                        }
+                        if max_len >= 8 {
+                            let key_hi = u32::from_le_bytes(
+                                data[abs_i + 4..abs_i + 8].try_into().unwrap(),
+                            );
+                            // Mid matches (8..15 bytes) use the small 8-byte-key
+                            // table with its two most recent candidates.
+                            let mut mid_cands = scratch.mid_cands[i];
+                            if mid_cands[0] != u32::MAX
+                                && mid_cands[1] != u32::MAX
+                                && mid_cands[0] < mid_cands[1]
+                            {
+                                mid_cands.swap(0, 1);
+                            }
+                            let mut mid_covered = 0usize;
+                            for cand in mid_cands {
+                                if cand == u32::MAX {
+                                    continue;
+                                }
+                                let pp = cand as usize;
+                                if pp >= global_cur {
+                                    continue;
+                                }
+                                let dist = global_cur - pp;
+                                if dist > self.dict_size {
+                                    continue;
+                                }
+                                let cur8 = key as u64 | ((key_hi as u64) << 32);
+                                if !self.history_key8_eq(pp, data, base, cur8) {
+                                    continue;
+                                }
+                                prof.inc_mid_candidate();
+                                prof.inc_match_len();
+                                let l =
+                                    self.match_len_from(pp, data, abs_i, base, 8, max_len);
+                                if l < 8 || l <= mid_covered {
+                                    continue;
+                                }
+                                prof.inc_mid_hit();
+                                let dist32 = dist as u32;
+                                let min_len = 2 + distance_adjust(dist32) as usize;
+                                let lo = (mid_covered + 1).max(min_len).max(4);
+                                if lo <= l {
+                                    relax_new_match(
+                                        cur_cost,
+                                        cur_reps,
+                                        i,
+                                        dist32,
+                                        l,
+                                        lo,
+                                        &mut scratch.costs,
+                                        &mut scratch.reps,
+                                        &mut scratch.choices,
+                                        &mut lens,
+                                        true,
+                                        prof,
+                                    );
+                                }
+                                mid_covered = l;
+                            }
+                            // Long matches (16+ bytes) traverse the deep 16-byte-key
+                            // chain, which is much shorter than a 4-byte chain.
+                            if max_len >= 16 {
+                                let key4_2 = u32::from_le_bytes(
+                                    data[abs_i + 8..abs_i + 12].try_into().unwrap(),
+                                );
+                                let key4_3 = u32::from_le_bytes(
+                                    data[abs_i + 12..abs_i + 16].try_into().unwrap(),
+                                );
+                                let key16 = key as u128
+                                    | ((key_hi as u128) << 32)
+                                    | ((key4_2 as u128) << 64)
+                                    | ((key4_3 as u128) << 96);
+                                let mut p = scratch.deep_heads[i];
+                                let mut checked = 0usize;
+                                let mut covered = 0usize;
+                                while p != u32::MAX && checked < max_chain {
+                                    prof.inc_chain_step();
+                                    if covered >= max_len {
+                                        break;
+                                    }
+                                    let pp = p as usize;
+                                    let dist = global_cur - pp;
+                                    if dist > self.dict_size {
+                                        break;
+                                    }
+                                    checked += 1;
+                                    prof.inc_deep_candidate();
+                                    if !self.history_key16_eq(pp, data, base, key16) {
+                                        p = if pp >= region_start_abs && pp < region_end_abs {
+                                            scratch.deep_links[pp - region_start_abs]
+                                        } else {
+                                            self.prev_pos(pp)
+                                        };
+                                        continue;
+                                    }
+                                    let dist32 = dist as u32;
+                                    let cached =
+                                        match_cache.lower_bound(dist32, global_cur);
+                                    if cached > 0 {
+                                        prof.inc_cache_hit();
+                                    }
+                                    let can_beat =
+                                        if covered >= 16 && cached <= covered {
+                                            self.history_byte(pp + covered, data, base)
+                                                == data[abs_i + covered]
+                                        } else {
+                                            true
+                                        };
+                                    if can_beat {
+                                        let l = if cached >= max_len {
+                                            max_len
+                                        } else {
+                                            let start = cached.max(16);
+                                            prof.inc_match_len();
+                                            let r = self.match_len_from(
+                                                pp, data, abs_i, base, start, max_len,
+                                            );
+                                            r
+                                        };
+                                        match_cache.record(dist32, global_cur, l);
+                                        if l > covered {
+                                            prof.inc_deep_hit();
+                                            let min_len =
+                                                2 + distance_adjust(dist32) as usize;
+                                            let lo = (covered + 1).max(min_len);
+                                            if lo <= l {
+                                                relax_new_match(
+                                                    cur_cost,
+                                                    cur_reps,
+                                                    i,
+                                                    dist32,
+                                                    l,
+                                                    lo,
+                                                    &mut scratch.costs,
+                                                    &mut scratch.reps,
+                                                    &mut scratch.choices,
+                                                    &mut lens,
+                                                    true,
+                                                    prof,
+                                                );
+                                            }
+                                            covered = l;
+                                        }
+                                        if l >= max_len {
+                                            break;
+                                        }
+                                    }
+                                    if covered >= self.effort.nice_len
+                                        || (checked >= self.effort.soft_depth
+                                            && covered >= 8)
+                                    {
+                                        break;
+                                    }
+                                    p = if pp >= region_start_abs && pp < region_end_abs {
+                                        scratch.deep_links[pp - region_start_abs]
+                                    } else {
+                                        self.prev_pos(pp)
+                                    };
+                                }
+                            }
+                        }
+                    } else {
+                        let mut p = if self.use_key_table {
+                            self.table_head(key)
+                        } else {
+                            let h = hash4_u32(key);
+                            let e = &self.head[h];
+                            if e.gen == self.current_gen {
+                                e.head
+                            } else {
+                                u32::MAX
+                            }
+                        };
+                        let mut checked = 0usize;
+                        let mut covered = 0usize;
+                        while p != u32::MAX && checked < max_chain {
+                            prof.inc_chain_step();
+                            if covered >= max_len {
+                                break;
+                            }
+                            let pp = p as usize;
+                            let dist = global_cur - pp;
+                            if dist > self.dict_size {
+                                break;
+                            }
+                            checked += 1;
+                            prof.inc_classic_candidate();
+                            if !self.use_key_table
+                                && self.history_key4(pp, data, base) != key
+                            {
+                                p = self.prev_pos(pp);
+                                continue;
+                            }
+                            let dist32 = dist as u32;
+                            let cached = match_cache.lower_bound(dist32, global_cur);
+                            if cached > 0 {
+                                prof.inc_cache_hit();
+                            }
+                            let can_beat = if covered >= 4 && cached <= covered {
+                                self.history_byte(pp + covered, data, base)
+                                    == data[abs_i + covered]
+                            } else {
+                                true
+                            };
+                            if can_beat {
+                                let l = if cached >= max_len {
+                                    max_len
+                                } else {
+                                    let start = cached.max(4);
+                                    prof.inc_match_len();
+                                    let r = self.match_len_from(
+                                        pp, data, abs_i, base, start, max_len,
+                                    );
+                                    r
+                                };
+                                match_cache.record(dist32, global_cur, l);
+                                if l > covered {
+                                    prof.inc_classic_hit();
+                                    let min_len =
+                                        2 + distance_adjust(dist32) as usize;
+                                    let lo = (covered + 1).max(min_len);
+                                    if lo <= l {
+                                        relax_new_match(
+                                            cur_cost,
+                                            cur_reps,
+                                            i,
+                                            dist32,
+                                            l,
+                                            lo,
+                                            &mut scratch.costs,
+                                            &mut scratch.reps,
+                                            &mut scratch.choices,
+                                            &mut lens,
+                                            false,
+                                            prof,
+                                        );
+                                    }
+                                    covered = l;
+                                }
+                                if l >= max_len {
+                                    break;
+                                }
+                            }
+                            if covered >= self.effort.nice_len
+                                || (checked >= self.effort.soft_depth && covered >= 8)
+                            {
+                                break;
+                            }
+                            p = self.prev_pos(pp);
+                        }
+                    }
+                }
+
+                if !self.use_deep_key {
+                    self.insert_pos(global_cur, data, base);
+                }
+            }
+            prof.add_parse_loop_ns(prof_elapsed_ns(t_loop));
+
+            if self.use_deep_key {
+                for i in 0..chunk_len {
+                    let off = chunk_start + i;
+                    let pos = base + off;
+                    if pos < u32::MAX as usize && off + 16 <= len {
+                        let pslot = pos & self.mask;
+                        if pslot >= self.prev.len() {
+                            self.prev.resize(pslot + 1, u32::MAX);
+                        }
+                        self.prev[pslot] = scratch.deep_links[i];
+                    }
+                }
+            }
+
+            // Carry the repeated-distance state across chunk boundaries.
+            self.rep = scratch.reps[chunk_len];
+
+            let t_emit = prof_now();
+            let needed_bits = (chunk_len + 8) / 8;
+            if scratch.path_bits.len() < needed_bits {
+                scratch.path_bits.resize(needed_bits, 0);
+            }
+            scratch.path_bits[..needed_bits].fill(0);
+            let mut pos = chunk_len;
+            while pos > 0 {
+                let choice = scratch.choices[pos];
+                scratch.path_bits[pos >> 3] |= 1u8 << (pos & 7);
+                match choice.kind {
+                    0 => pos -= 1,
+                    1 | 2 => {
+                        let match_len = choice.len as usize;
+                        debug_assert!(match_len >= 2 && match_len <= pos);
+                        pos -= match_len;
+                    }
+                    _ => unreachable!("invalid parser choice"),
+                }
+            }
+            for pos in 1..=chunk_len {
+                if scratch.path_bits[pos >> 3] & (1u8 << (pos & 7)) == 0 {
+                    continue;
+                }
+                let choice = scratch.choices[pos];
+                let sym = match choice.kind {
+                    0 => Sym::Lit(choice.k),
+                    1 => Sym::MatchRep {
+                        k: choice.k,
+                        len: choice.len as u32,
+                    },
+                    2 => Sym::MatchNew {
+                        len: choice.len as u32,
+                        dist: choice.dist,
+                    },
+                    _ => unreachable!("invalid parser choice"),
+                };
+                prof.inc_parser_symbol();
+                sink.emit(sym);
+            }
+            prof.add_parse_emit_ns(prof_elapsed_ns(t_emit));
+
+            chunk_start += chunk_len;
+            if let Some(cb) = progress {
+                if chunk_start >= last_progress.saturating_add(65_536) {
+                    last_progress = chunk_start;
+                    cb(chunk_start as u64);
+                }
+            }
+        }
+
+        self.parse_scratch = scratch;
+        if let Some(cb) = progress {
+            if last_progress != len {
+                cb(len as u64);
+            }
         }
         self.last_len = 0;
         let _ = self.last_len;
@@ -2233,26 +3617,43 @@ impl LzEncoder {
         filter_opts: &EncoderFilterOptions,
         progress: Option<&dyn Fn(u64)>,
     ) -> Result<Vec<u8>> {
+        let t_total = prof_now();
+        let mut phase = ProfileStats::default();
+        phase.add_files(1);
+        phase.add_input_bytes(data.len() as u64);
         if !solid {
             self.reset();
         }
+        let t_filter = prof_now();
         let (transformed, records) =
             apply_encoder_filters_for_method(data, filter_opts, self.effort.method)?;
+        phase.add_filter_ns(prof_elapsed_ns(t_filter));
+        phase.add_filter_records(records.len() as u64);
         let data: &[u8] = transformed.as_ref();
         let base = self.history_len;
         let mut sink = SymbolSink::new(&records);
+        let t_parse = prof_now();
         if self.effort.lazy {
-            self.parse_lazy(data, base, &mut sink, progress);
+            self.parse_lazy(data, base, &mut sink, progress, &mut phase);
         } else {
-            self.parse_optimal(data, base, &mut sink, progress);
+            self.parse_optimal(data, base, &mut sink, progress, &mut phase);
         }
-        let encoded = sink.finish();
+        phase.add_parse_ns(prof_elapsed_ns(t_parse));
+        let t_sink = prof_now();
+        let (encoded, sink_prof) = sink.finish();
+        phase.add_sink_flush_ns(prof_elapsed_ns(t_sink));
+        phase.merge(&sink_prof);
+        phase.add_output_bytes(encoded.len() as u64);
+        let t_commit = prof_now();
         if self.undo.is_some() {
             let start_off = data.len().saturating_sub(self.ring_size);
             self.pending_history = Some((base + start_off, data[start_off..].to_vec()));
         } else {
             self.commit_history(base, data);
         }
+        phase.add_commit_ns(prof_elapsed_ns(t_commit));
+        phase.add_total_ns(prof_elapsed_ns(t_total));
+        self.profile.merge(&phase);
         Ok(encoded)
     }
 }
@@ -2292,6 +3693,35 @@ mod tests {
         roundtrip(&text);
         let data: Vec<u8> = (0..10000u32).map(|i| (i * 37 % 251) as u8).collect();
         roundtrip(&data);
+    }
+
+    #[test]
+    #[ignore = "slow in debug builds (multi-chunk m5 roundtrip)"]
+    fn roundtrip_optimal_across_chunk_boundaries() {
+        // Long runs keep this multi-chunk test fast in debug builds while
+        // still exercising the 128 KiB chunk cut and filter injection.
+        let data = vec![0x5Au8; 2 * PARSE_CHUNK_SIZE + 137];
+        let mut enc = LzEncoder::new();
+        let packed = enc.encode(&data, false);
+        let mut dec = Rar5Unpacker::new();
+        let out = dec
+            .decode_file(
+                &packed,
+                Some(data.len() as u64),
+                false,
+                AlgorithmVersion::Unpack50,
+                DICT_SIZE as u64,
+            )
+            .unwrap();
+        assert_eq!(out, data);
+
+        // Force a filter across chunk boundaries as well.
+        let delta_opts = EncoderFilterOptions {
+            executable: FilterMode::Disabled,
+            delta: FilterMode::Force,
+            delta_channels: Some(1),
+        };
+        assert!(roundtrip_filters(&data, &delta_opts) >= 1);
     }
 
     #[test]

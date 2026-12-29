@@ -159,8 +159,11 @@ pub struct WriteOptions {
     pub attached_services: BTreeMap<String, AttachedServices>,
     /// Optional progress callback receiving cumulative input bytes processed.
     pub progress: Option<ProgressCallback>,
-    /// Number of worker threads for independent files of non-solid archives.
-    /// 1 = sequential (default). Solid archives are always sequential.
+    /// Number of worker threads for non-solid archives. When several input
+    /// files are present, workers process independent files; for a single
+    /// file, the m4/m5 optimal parser splits it into 128 KiB chunks across
+    /// up to 8 worker threads. 1 = sequential (default). Solid archives are
+    /// always sequential.
     pub threads: usize,
 }
 
@@ -2065,6 +2068,9 @@ pub fn create_archive(
     } else {
         LzEncoder::with_dictionary_and_method(dict_size as u32, options.method)
     };
+    if !solid_archive && regular.len() <= 1 {
+        encoder.set_threads(options.threads.max(1));
+    }
     let mut solid_state_active = false;
     let mut group_files = 0usize;
     let mut group_bytes = 0u64;

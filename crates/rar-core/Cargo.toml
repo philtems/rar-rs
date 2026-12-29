@@ -8,3 +8,7 @@ homepage.workspace = true
 description = "Pure Rust implementation of the RAR archive format (reader/parser first)"
 
 [dependencies]
+
+[features]
+# Enable encoder phase timings and hot-loop counters (see profile.rs).
+profile = []

@@ -78,6 +78,7 @@ Extraction switches:
 | `-ts-` | Do not restore file times |
 | `-ts[m,c,a,p]` | Restore/select time metadata (default enabled) |
 | `-ow` | Request owner restoration metadata where supported |
+| `-mt<threads>` | RAR5 extraction/test worker threads (block-parallel decoding + parallel hashing) |
 | `-ams`, `-amr`, `-am` | Accepted for compatibility |
 
 Extraction behavior:
@@ -127,6 +128,7 @@ Common creation switches:
 | `-qo`, `-qo+`, `-qo-` | Quick Open service: auto (default), always, never |
 | `-sfx[=module]` | Produce a single-file SFX archive using an SFX module |
 | `-ts-`, `-ts[m,c,a,p]` | Timestamp metadata switches |
+| `-mt<threads>` | Worker threads for RAR5 block-parallel decompression and parallel CRC/BLAKE2sp (extraction/test; default 1; bare `-mt` uses all CPUs) |
 | `-ow` | Store Unix owner/group metadata |
 | `-ams`, `-am` | Save original archive name/time in main metadata |
 | `-amr` | Accepted metadata switch |
